@@ -3,9 +3,9 @@ name: Lean
 on:
   push:
     branches: [main]
-    paths: ["lean/**", ".github/workflows/lean.yml"]
+    paths: ["lean/**", "lean-sparsestack/**", ".github/workflows/lean.yml"]
   pull_request:
-    paths: ["lean/**", ".github/workflows/lean.yml"]
+    paths: ["lean/**", "lean-sparsestack/**", ".github/workflows/lean.yml"]
   workflow_dispatch:
 
 permissions:
@@ -17,18 +17,23 @@ concurrency:
 
 jobs:
   build:
-    name: Build and audit axioms
+    name: Build and audit axioms (${{ matrix.package }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # lean-sparsestack pins the older toolchain of the upstream SparseStack proof.
+        package: [lean, lean-sparsestack]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 
-      # Installs the toolchain from lean/lean-toolchain, fetches the Mathlib cache,
+      # Installs the toolchain from <package>/lean-toolchain, fetches the Mathlib cache,
       # runs `lake build`, then fails if any declaration under the project's root
       # namespace depends on an axiom beyond propext / Classical.choice / Quot.sound
       # (catches sorry, native_decide and home-rolled axioms).
       - uses: leanprover/lean-action@v1
         with:
-          lake-package-directory: lean
+          lake-package-directory: ${{ matrix.package }}
           use-mathlib-cache: true
           axiom-audit: true
