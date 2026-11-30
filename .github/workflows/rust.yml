@@ -30,15 +30,8 @@ jobs:
       - run: nix develop -c cargo clippy --release --all-targets -- -D warnings
       - run: nix develop -c cargo test --release
       # Small end-to-end run: solutions must agree with dgels (checked by eye in the log).
-      # OpenBLAS's run-time CPU detection can divide by zero on some virtualised x86 runners
-      # (SIGFPE), so the core type is pinned there.
-      - run: lscpu | head -20
-      - name: Backtrace of the end-to-end run (temporary diagnostics)
-        continue-on-error: true
-        run: |
-          nix develop -c cargo build --release --bin bench
-          nix run nixpkgs#gdb -- -batch -ex run -ex bt --args \
-            target/release/bench 20000 50 illcond 8:512:5 2:1000 2>&1 | tail -40
+      # OpenBLAS 0.3.33's threaded dgemm (gemm_driver) raises SIGFPE on the hosted x86 runners
+      # (AMD EPYC 9V74 exposed as 4 vCPUs); an explicit thread count avoids it.
       - run: nix develop -c cargo run --release --bin bench -- 20000 50 illcond 8:512:5 2:1000
         env:
-          OPENBLAS_CORETYPE: Haswell
+          OPENBLAS_NUM_THREADS: 4
