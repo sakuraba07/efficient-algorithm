@@ -2,8 +2,9 @@
 //!
 //! Usage: bench N D KIND S:B [S:B ...]
 //!   KIND = gauss (i.i.d. Gaussian) or coherent (Gaussian with 1% of rows scaled by 1e3 and
-//!   column scales spanning 1e-4..1, i.e. ill-conditioned).
-use sketchls::{lapack, lsqr, sketch};
+//!   column scales spanning 1e-4..1), or illcond (G M with G Gaussian and M = diag(σ) Qᵀ for a random
+//!   orthogonal Q and σ spanning 1..1e-8, so κ(A) ≈ 1e8).
+use sketchls::{fused, lapack, lsqr, sketch};
 use std::time::Instant;
 
 fn gaussians(n: usize, seed: u64) -> Vec<f64> {
@@ -54,6 +55,30 @@ fn main() {
             }
         }
     }
+    if kind == "illcond" {
+        // Q: orthonormal columns (modified Gram-Schmidt, column-major d x d).
+        let mut q = gaussians(d * d, 5);
+        for j in 0..d {
+            for i in 0..j {
+                let dp: f64 = (0..d).map(|r| q[i * d + r] * q[j * d + r]).sum();
+                for r in 0..d {
+                    q[j * d + r] -= dp * q[i * d + r];
+                }
+            }
+            let nr = (0..d).map(|r| q[j * d + r].powi(2)).sum::<f64>().sqrt();
+            q[j * d..(j + 1) * d].iter_mut().for_each(|v| *v /= nr);
+        }
+        // M = diag(σ) Qᵀ, so A = G M has singular values ≈ √n σ and mixed columns
+        // (a pure column scaling G diag(σ) would be harmless for the normal equations).
+        let mut m = vec![0.0; d * d];
+        for c in 0..d {
+            for r in 0..d {
+                let sr = 10f64.powf(-8.0 * r as f64 / (d - 1) as f64);
+                m[c * d + r] = sr * q[r * d + c];
+            }
+        }
+        a = lapack::gemm(n, d, d, &a, &m);
+    }
     let xt = gaussians(d, 2);
     let mut rhs = vec![0.0; n];
     lapack::gemv(false, n, d, 1.0, &a, &xt, 0.0, &mut rhs);
@@ -90,11 +115,32 @@ fn main() {
         x_ref = bc[..d].to_vec();
     }
     let r_ref = resid(&x_ref);
+    let errs = |x: &[f64]| {
+        let dx = x
+            .iter()
+            .zip(&x_ref)
+            .map(|(p, q)| (p - q).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / x_ref.iter().map(|q| q * q).sum::<f64>().sqrt();
+        (dx, resid(x) / r_ref - 1.0)
+    };
     println!("# n={n} d={d} kind={kind} threads={threads}");
     println!("method,s,b,m,t_sketch,t_qr,t_lsqr,t_total,iters,rel_dx,resid_ratio_minus_1");
     println!("dgels,,,,,,,{t_gels:.4},,0,0");
+    {
+        let mut t_ne = f64::INFINITY;
+        let mut x_ne = Vec::new();
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            x_ne = lapack::normal_eq(n, d, &a, &rhs);
+            t_ne = t_ne.min(t0.elapsed().as_secs_f64());
+        }
+        let (dx, rr) = errs(&x_ne);
+        println!("normal_eq,,,,,,,{t_ne:.4},,{dx:.2e},{rr:.2e}");
+    }
 
-    for (s, b) in configs {
+    for ((s, b), variant) in configs.iter().flat_map(|&c| [(c, "sketch"), (c, "fused")]) {
         let m = s * b;
         let mut best: Option<(f64, f64, f64, lsqr::LsqrResult)> = None;
         for rep in 0..reps {
@@ -103,7 +149,11 @@ fn main() {
             let t1 = Instant::now();
             lapack::geqrf(m, d, &mut sa);
             let t2 = Instant::now();
-            let res = lsqr::lsqr(&a, n, d, &sa, m, &rhs, 1e-14, 1000);
+            let res = if variant == "fused" {
+                fused::lsqr_fused(&a, n, d, &sa, m, &rhs, 1e-14, 1000, threads)
+            } else {
+                lsqr::lsqr(&a, n, d, &sa, m, &rhs, 1e-14, 1000)
+            };
             let t3 = Instant::now();
             let ts = (
                 (t1 - t0).as_secs_f64(),
@@ -118,17 +168,9 @@ fn main() {
             }
         }
         let (ts, tq, tl, res) = best.unwrap();
-        let dx = res
-            .x
-            .iter()
-            .zip(&x_ref)
-            .map(|(p, q)| (p - q).powi(2))
-            .sum::<f64>()
-            .sqrt()
-            / x_ref.iter().map(|q| q * q).sum::<f64>().sqrt();
-        let rr = resid(&res.x) / r_ref - 1.0;
+        let (dx, rr) = errs(&res.x);
         println!(
-            "sketch,{s},{b},{m},{ts:.4},{tq:.4},{tl:.4},{:.4},{},{dx:.2e},{rr:.2e}",
+            "{variant},{s},{b},{m},{ts:.4},{tq:.4},{tl:.4},{:.4},{},{dx:.2e},{rr:.2e}",
             ts + tq + tl,
             res.iters
         );

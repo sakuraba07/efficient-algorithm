@@ -40,6 +40,50 @@ unsafe extern "C" {
         y: *mut f64,
         incy: *const c_int,
     );
+    fn dgemm_(
+        ta: *const c_char,
+        tb: *const c_char,
+        m: *const c_int,
+        n: *const c_int,
+        k: *const c_int,
+        alpha: *const f64,
+        a: *const f64,
+        lda: *const c_int,
+        b: *const f64,
+        ldb: *const c_int,
+        beta: *const f64,
+        c: *mut f64,
+        ldc: *const c_int,
+    );
+    fn dsyrk_(
+        uplo: *const c_char,
+        trans: *const c_char,
+        n: *const c_int,
+        k: *const c_int,
+        alpha: *const f64,
+        a: *const f64,
+        lda: *const c_int,
+        beta: *const f64,
+        c: *mut f64,
+        ldc: *const c_int,
+    );
+    fn dpotrf_(
+        uplo: *const c_char,
+        n: *const c_int,
+        a: *mut f64,
+        lda: *const c_int,
+        info: *mut c_int,
+    );
+    fn dpotrs_(
+        uplo: *const c_char,
+        n: *const c_int,
+        nrhs: *const c_int,
+        a: *const f64,
+        lda: *const c_int,
+        b: *mut f64,
+        ldb: *const c_int,
+        info: *mut c_int,
+    );
     fn dtrsv_(
         uplo: *const c_char,
         trans: *const c_char,
@@ -171,4 +215,67 @@ pub fn trsv_upper(trans: bool, n: usize, r: &[f64], ld: usize, x: &mut [f64]) {
     );
     let (ni, ldi, inc) = (ci(n), ci(ld), 1);
     unsafe { dtrsv_(&u, &t, &d, &ni, r.as_ptr(), &ldi, x.as_mut_ptr(), &inc) }
+}
+
+/// Normal equations `AᵀA x = Aᵀb` by `dsyrk` + Cholesky (fast; loses accuracy as κ(A)²).
+pub fn normal_eq(m: usize, n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
+    let (mi, ni, one) = (ci(m), ci(n), 1);
+    let (u, t) = (b'U' as c_char, b'T' as c_char);
+    let mut c = vec![0.0; n * n];
+    let mut x = vec![0.0; n];
+    gemv(true, m, n, 1.0, a, b, 0.0, &mut x);
+    let mut info = 0;
+    unsafe {
+        dsyrk_(
+            &u,
+            &t,
+            &ni,
+            &mi,
+            &1.0,
+            a.as_ptr(),
+            &mi,
+            &0.0,
+            c.as_mut_ptr(),
+            &ni,
+        );
+        dpotrf_(&u, &ni, c.as_mut_ptr(), &ni, &mut info);
+        assert_eq!(info, 0, "dpotrf failed");
+        dpotrs_(
+            &u,
+            &ni,
+            &one,
+            c.as_ptr(),
+            &ni,
+            x.as_mut_ptr(),
+            &ni,
+            &mut info,
+        );
+    }
+    assert_eq!(info, 0, "dpotrs failed");
+    x
+}
+
+/// `C = A B` for column-major `A` (`m x k`) and `B` (`k x n`).
+pub fn gemm(m: usize, n: usize, k: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
+    let (mi, ni, ki) = (ci(m), ci(n), ci(k));
+    let nt = b'N' as c_char;
+    let mut c = vec![0.0; m * n];
+    unsafe {
+        dgemm_(
+            &nt,
+            &nt,
+            &mi,
+            &ni,
+            &ki,
+            &1.0,
+            a.as_ptr(),
+            &mi,
+            b.as_ptr(),
+            &ki,
+            &0.0,
+            c.as_mut_ptr(),
+            &mi,
+        );
+    }
+    c
 }
