@@ -56,4 +56,18 @@ theorem check_d200_e12_s32 : check 64 200 32 675 6 1 100 1 2 = true := by
 theorem check_d200_e12_s64 : check 64 200 64 205 8 1 100 1 2 = true := by
   decide +kernel
 
+/-! ### Power-of-two bucket counts for the seeded hash (`Seeded.lean`), d = 200, δ = 1/100 -/
+
+/-- `d = 200, ε = 4/5`: `s = 8, b = 4096` (`m = 32768`), moment order `q = 5`. -/
+theorem check_d200_e45_s8_b4096 : check 64 200 8 4096 5 1 100 4 5 = true := by
+  decide +kernel
+
+/-- `d = 200, ε = 4/5`: `s = 16, b = 1024` (`m = 16384`), moment order `q = 6`. -/
+theorem check_d200_e45_s16_b1024 : check 64 200 16 1024 6 1 100 4 5 = true := by
+  decide +kernel
+
+/-- `d = 200, ε = 4/5`: `s = 32, b = 256` (`m = 8192`), moment order `q = 7`. -/
+theorem check_d200_e45_s32_b256 : check 64 200 32 256 7 1 100 4 5 = true := by
+  decide +kernel
+
 end SparseStackCert

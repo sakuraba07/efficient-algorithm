@@ -1,3 +1,4 @@
 import SparseStackCert.Check
 import SparseStackCert.Sound
 import SparseStackCert.Instances
+import SparseStackCert.Seeded
