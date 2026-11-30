@@ -1,0 +1,67 @@
+# efficient-algorithm
+
+Lean 4 で機械検証された新しいアルゴリズム・計算量の成果から、近似やハードウェアの性質を使って
+**実用的な変種**を作れるかを検証するプロジェクト。
+
+## 構成
+
+```
+flake.nix / flake.lock   開発環境（aarch64-linux / aarch64-darwin / x86_64-linux）
+lean/                    Lean 4 + Mathlib（パッケージ名 EfficientAlgorithm。版は lean-toolchain と lake-manifest.json で固定）
+survey/                  Lean 検証済み成果のカタログ（survey/catalog.md）
+```
+
+Rust の実装（`crates/`）と解析（`analysis/`）は、深掘りする題材が決まった時点で追加する。
+
+## 環境
+
+```sh
+direnv allow        # 以後はディレクトリに入るだけで有効になる（.envrc: use flake）
+# または
+nix develop
+```
+
+| 用途 | 内容 |
+|---|---|
+| Lean | `elan`（ツールチェーンは `lean/lean-toolchain` に従う）。Mathlib は `lake exe cache get` でビルド済みキャッシュを取得 |
+| 実装 | Rust（rustc, cargo, clippy, rustfmt, rust-analyzer）。版は `flake.lock` で固定 |
+| ベースライン | FLINT（mod p 行列乗算など、FFI 経由）。Linux では OpenBLAS、macOS では Accelerate |
+| 計測・解析 | hyperfine、perf（Linux のみ）、Python（numpy, scipy, pandas, matplotlib）、ruff、jq |
+| リポジトリ | gh（GitHub CLI。CI の確認など） |
+
+### 計測についての方針
+
+- **開発と Lean の作業**は NixOS VM（aarch64-linux）で行う。
+- **論文などに載せる計測**は **macOS ネイティブ**（`nix develop`、aarch64-darwin）で行う。
+  VM では AMX（Accelerate）が使えず、仮想化による揺らぎも入るため。
+- VM のメモリは 7GB なので、Mathlib のフルビルドや大きな外部証明の再検証はできない。キャッシュの取得を前提にする。
+
+### Lean
+
+```sh
+cd lean
+lake exe cache get   # Mathlib のビルド済みキャッシュを取得
+lake build
+```
+
+### Rust から FLINT を使う
+
+devShell は `pkg-config` と `LIBCLANG_PATH` を設定済みなので、`build.rs` で
+`pkg-config` クレートを使って `flint` をリンクできる。バインディングを自動生成するなら `bindgen` も使える。
+
+## 計算資源の使い分け（Lean）
+
+| 場面 | 実行場所 |
+|---|---|
+| 日々の証明開発 | VM、または **macOS ネイティブ**（メモリを VM の 7 GB に縛られない。`cd lean && lake exe cache get` で準備） |
+| 回帰チェック | **GitHub Actions**（`.github/workflows/lean.yml`）。`lean/` を変更して push すると、`lake build` と公理の監査が走る |
+| 16 GB を超える重い検証 | 必要になった時点で larger runner やクラウドの大メモリ VM を検討する |
+
+公理の監査では、`EfficientAlgorithm` 名前空間の宣言が `propext` / `Classical.choice` / `Quot.sound` 以外の公理に
+依存していると CI が失敗する（`sorry`、`native_decide`、独自の公理を検出する）。
+
+`flake.nix` を変更したときは `.github/workflows/nix.yml` が全システム向けの評価（`nix flake check --all-systems`）を行う。
+
+## ライセンス
+
+MIT（`LICENSE` を参照）。`survey/data/` の取得データは各提供元のライセンスに従う（Palomar: CC0、whataifound.org: CC BY 4.0）。

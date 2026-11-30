@@ -1,0 +1,34 @@
+name: Lean
+
+on:
+  push:
+    branches: [main]
+    paths: ["lean/**", ".github/workflows/lean.yml"]
+  pull_request:
+    paths: ["lean/**", ".github/workflows/lean.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and audit axioms
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      # Installs the toolchain from lean/lean-toolchain, fetches the Mathlib cache,
+      # runs `lake build`, then fails if any declaration under the project's root
+      # namespace depends on an axiom beyond propext / Classical.choice / Quot.sound
+      # (catches sorry, native_decide and home-rolled axioms).
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean
+          use-mathlib-cache: true
+          axiom-audit: true

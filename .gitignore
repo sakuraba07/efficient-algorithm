@@ -1,0 +1,18 @@
+# Nix / direnv
+result
+result-*
+.direnv/
+
+# Rust
+target/
+
+# Lean
+.lake/
+
+# Python
+__pycache__/
+.ruff_cache/
+*.ipynb_checkpoints
+
+# Benchmark raw outputs (keep summarized results under analysis/)
+bench/results/raw/
