@@ -20,7 +20,10 @@ concurrency:
 jobs:
   check:
     name: fmt, clippy, test (devShell toolchain)
-    runs-on: ubuntu-latest
+    # arm64, like the development VM and the M1 Pro (also exercises the PMULL path). On the hosted
+    # x86 runners (AMD EPYC 9V74) OpenBLAS 0.3.33's dgemm raised SIGFPE in gemm_driver, even
+    # single-threaded and with OPENBLAS_CORETYPE pinned.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -30,9 +33,4 @@ jobs:
       - run: nix develop -c cargo clippy --release --all-targets -- -D warnings
       - run: nix develop -c cargo test --release
       # Small end-to-end run: solutions must agree with dgels (checked by eye in the log).
-      # OpenBLAS 0.3.33's threaded dgemm (gemm_driver) raises SIGFPE on the hosted x86 runners
-      # (AMD EPYC 9V74 exposed as 4 vCPUs), also with 4 threads set explicitly; the CI smoke test
-      # therefore runs OpenBLAS single-threaded.
       - run: nix develop -c cargo run --release --bin bench -- 20000 50 illcond 8:512:5 2:1000
-        env:
-          OPENBLAS_NUM_THREADS: 1
