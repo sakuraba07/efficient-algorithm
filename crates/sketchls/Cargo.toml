@@ -1,0 +1,8 @@
+[package]
+name = "sketchls"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Sketch-and-precondition least squares with SparseStack sketches (certified sizes)"
+
+[dependencies]

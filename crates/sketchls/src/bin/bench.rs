@@ -1,0 +1,136 @@
+//! Benchmark: LAPACK `dgels` versus sketch-and-precondition LSQR with given (s, b) sketches.
+//!
+//! Usage: bench N D KIND S:B [S:B ...]
+//!   KIND = gauss (i.i.d. Gaussian) or coherent (Gaussian with 1% of rows scaled by 1e3 and
+//!   column scales spanning 1e-4..1, i.e. ill-conditioned).
+use sketchls::{lapack, lsqr, sketch};
+use std::time::Instant;
+
+fn gaussians(n: usize, seed: u64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(n + 1);
+    let mut i = 0u64;
+    while out.len() < n {
+        let h1 = sketch::mix64(seed ^ (2 * i));
+        let h2 = sketch::mix64(seed ^ (2 * i + 1));
+        let u1 = ((h1 >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        let u2 = (h2 >> 11) as f64 / (1u64 << 53) as f64;
+        let r = (-2.0 * u1.ln()).sqrt();
+        let t = 2.0 * std::f64::consts::PI * u2;
+        out.push(r * t.cos());
+        out.push(r * t.sin());
+        i += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let n: usize = args[1].parse().unwrap();
+    let d: usize = args[2].parse().unwrap();
+    let kind = args[3].as_str();
+    let configs: Vec<(usize, usize)> = args[4..]
+        .iter()
+        .map(|c| {
+            let (s, b) = c.split_once(':').unwrap();
+            (s.parse().unwrap(), b.parse().unwrap())
+        })
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map(|x| x.get())
+        .unwrap_or(1);
+
+    let mut a = gaussians(n * d, 1);
+    if kind == "coherent" {
+        for j in 0..d {
+            let cs = 10f64.powf(-4.0 * j as f64 / (d - 1) as f64);
+            for i in 0..n {
+                let rs = if sketch::mix64(77 ^ i as u64).is_multiple_of(100) {
+                    1e3
+                } else {
+                    1.0
+                };
+                a[j * n + i] *= cs * rs;
+            }
+        }
+    }
+    let xt = gaussians(d, 2);
+    let mut rhs = vec![0.0; n];
+    lapack::gemv(false, n, d, 1.0, &a, &xt, 0.0, &mut rhs);
+    let noise = gaussians(n, 3);
+    let bn = rhs.iter().map(|v| v * v).sum::<f64>().sqrt() / (n as f64).sqrt();
+    rhs.iter_mut()
+        .zip(&noise)
+        .for_each(|(r, e)| *r += 1e-3 * bn * e);
+
+    let resid = |x: &[f64]| {
+        let mut r = rhs.clone();
+        lapack::gemv(false, n, d, -1.0, &a, x, 1.0, &mut r);
+        r.iter().map(|v| v * v).sum::<f64>().sqrt()
+    };
+
+    let reps: usize = std::env::var("REPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    // Warm up BLAS threads.
+    {
+        let mut w = gaussians(200 * 50, 9);
+        lapack::geqrf(200, 50, &mut w);
+    }
+    // Baseline: dgels on a copy (minimum over `reps` runs).
+    let mut t_gels = f64::INFINITY;
+    let mut x_ref = Vec::new();
+    for _ in 0..reps {
+        let mut ac = a.clone();
+        let mut bc = rhs.clone();
+        let t0 = Instant::now();
+        lapack::gels(n, d, &mut ac, &mut bc);
+        t_gels = t_gels.min(t0.elapsed().as_secs_f64());
+        x_ref = bc[..d].to_vec();
+    }
+    let r_ref = resid(&x_ref);
+    println!("# n={n} d={d} kind={kind} threads={threads}");
+    println!("method,s,b,m,t_sketch,t_qr,t_lsqr,t_total,iters,rel_dx,resid_ratio_minus_1");
+    println!("dgels,,,,,,,{t_gels:.4},,0,0");
+
+    for (s, b) in configs {
+        let m = s * b;
+        let mut best: Option<(f64, f64, f64, lsqr::LsqrResult)> = None;
+        for rep in 0..reps {
+            let t0 = Instant::now();
+            let mut sa = sketch::apply(&a, n, d, s, b, 0xC0FFEE + rep as u64, threads);
+            let t1 = Instant::now();
+            lapack::geqrf(m, d, &mut sa);
+            let t2 = Instant::now();
+            let res = lsqr::lsqr(&a, n, d, &sa, m, &rhs, 1e-14, 1000);
+            let t3 = Instant::now();
+            let ts = (
+                (t1 - t0).as_secs_f64(),
+                (t2 - t1).as_secs_f64(),
+                (t3 - t2).as_secs_f64(),
+            );
+            if best
+                .as_ref()
+                .is_none_or(|b| ts.0 + ts.1 + ts.2 < b.0 + b.1 + b.2)
+            {
+                best = Some((ts.0, ts.1, ts.2, res));
+            }
+        }
+        let (ts, tq, tl, res) = best.unwrap();
+        let dx = res
+            .x
+            .iter()
+            .zip(&x_ref)
+            .map(|(p, q)| (p - q).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / x_ref.iter().map(|q| q * q).sum::<f64>().sqrt();
+        let rr = resid(&res.x) / r_ref - 1.0;
+        println!(
+            "sketch,{s},{b},{m},{ts:.4},{tq:.4},{tl:.4},{:.4},{},{dx:.2e},{rr:.2e}",
+            ts + tq + tl,
+            res.iters
+        );
+    }
+}

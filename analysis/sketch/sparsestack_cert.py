@@ -85,7 +85,7 @@ def prescription(d, delta, eps):
     return q, s, b, s * b
 
 
-def ok(d, s, b, eps, delta, qmax=120):
+def ok(d, s, b, eps, delta, qmax=60):
     return best_q(d, s, b, eps, qmax)[0] <= math.log(delta)
 
 

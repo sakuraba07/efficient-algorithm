@@ -29,4 +29,31 @@ theorem sparseStack_d100_s128 {n : ℕ} (F : Frame n 100) :
   (certified_sparseStack F (by decide) (by decide) (by decide) (by decide) (by decide)
     (by decide) (by decide) check_d100_s128).1
 
+
+/-! ### Parameters used by `crates/sketchls` (d = 200, δ = 1/100) -/
+
+/-- `d = 200, ε = 4/5`: `s = 16, b = 742` (`m = 11872`). -/
+theorem check_d200_e45_s16 : check 64 200 16 742 5 1 100 4 5 = true := by
+  decide +kernel
+
+/-- `d = 200, ε = 4/5`: `s = 32, b = 211` (`m = 6752`). -/
+theorem check_d200_e45_s32 : check 64 200 32 211 7 1 100 4 5 = true := by
+  decide +kernel
+
+/-- `d = 200, ε = 4/5`: `s = 64, b = 72` (`m = 4608`). -/
+theorem check_d200_e45_s64 : check 64 200 64 72 9 1 100 4 5 = true := by
+  decide +kernel
+
+/-- `d = 200, ε = 4/5`: `s = 128, b = 28` (`m = 3584`). -/
+theorem check_d200_e45_s128 : check 64 200 128 28 12 1 100 4 5 = true := by
+  decide +kernel
+
+/-- `d = 200, ε = 1/2`: `s = 32, b = 675` (`m = 21600`). -/
+theorem check_d200_e12_s32 : check 64 200 32 675 6 1 100 1 2 = true := by
+  decide +kernel
+
+/-- `d = 200, ε = 1/2`: `s = 64, b = 205` (`m = 13120`). -/
+theorem check_d200_e12_s64 : check 64 200 64 205 8 1 100 1 2 = true := by
+  decide +kernel
+
 end SparseStackCert
