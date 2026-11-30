@@ -1,0 +1,21 @@
+name = "SparseStackCert"
+version = "0.1.0"
+defaultTargets = ["SparseStackCert"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+# Lean-verified SparseStack proof (PALOMAR-2026-09-20-000005), pinned to the registered commit.
+[[require]]
+name = "SparseStackV3"
+git = "https://github.com/DiarHaidary/Improved-SparseStack-Constants.git"
+rev = "782e60fd7cd8382ac45fbbe13c706b949387acb8"
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "db584cd6d46c92f209a44c0f1c829460d327499d"
+
+[[lean_lib]]
+name = "SparseStackCert"
