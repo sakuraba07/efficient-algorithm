@@ -30,4 +30,4 @@ jobs:
       - run: nix develop -c cargo clippy --release --all-targets -- -D warnings
       - run: nix develop -c cargo test --release
       # Small end-to-end run: solutions must agree with dgels (checked by eye in the log).
-      - run: nix develop -c ./target/release/bench 20000 50 illcond 8:512:5 2:1000
+      - run: nix develop -c cargo run --release --bin bench -- 20000 50 illcond 8:512:5 2:1000
