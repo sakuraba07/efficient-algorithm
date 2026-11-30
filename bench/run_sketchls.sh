@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Benchmark of record for crates/sketchls. Run inside `nix develop` on macOS native (Accelerate).
+# Usage: bench/run_sketchls.sh [N] [D]   (defaults: 1000000 200; needs about 4 GB of free memory)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+N=${1:-1000000}
+D=${2:-200}
+HOST=$(uname -s)-$(uname -m)
+OUT=bench/results/sketchls_${HOST}_n${N}_d${D}
+mkdir -p bench/results
+cargo build --release -p sketchls
+{
+  echo "# $(date -u +%FT%TZ) $(uname -a)"
+  echo "# $(rustc --version)"
+  [ "$(uname -s)" = Darwin ] && echo "# $(sysctl -n machdep.cpu.brand_string)"
+} > "$OUT.meta"
+# certified (d = 200, delta = 1/100; see lean-sparsestack/SparseStackCert/Instances.lean),
+# heuristic (no guarantee), and the universal rule of the upstream theorem.
+[ "$D" = 200 ] || echo "warning: the certified (s, b) pairs below are for d = 200 only" >&2
+CERT="16:742 32:211 64:72 128:28 32:675 64:205"
+HEUR="8:100 1:4000 1:12000 2:2000 2:6000 4:1000 4:3000 8:500 8:1500 16:250"
+RULE="180:151 288:242"
+for kind in coherent gauss; do
+  REPS=${REPS:-3} ./target/release/bench "$N" "$D" "$kind" $CERT $HEUR $RULE | tee "${OUT}_${kind}.csv"
+done
