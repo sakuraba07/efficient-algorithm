@@ -8,10 +8,21 @@ Lean 4 で機械検証された新しいアルゴリズム・計算量の成果�
 ```
 flake.nix / flake.lock   開発環境（aarch64-linux / aarch64-darwin / x86_64-linux）
 lean/                    Lean 4 + Mathlib（パッケージ名 EfficientAlgorithm。版は lean-toolchain と lake-manifest.json で固定）
+lean-sparsestack/        SparseStack の問題ごとの証明つきパラメータ（上流の証明に合わせて Lean v4.33）
 survey/                  Lean 検証済み成果のカタログ（survey/catalog.md）
+research/                題材ごとの研究ノート（結論と根拠）
+analysis/                解析スクリプト（Python）
+crates/                  Rust の実装（crates/sketchls：スケッチ前処理つき最小二乗法）
+bench/                   計測スクリプトと結果（正式な数値は macOS ネイティブ）
 ```
 
-Rust の実装（`crates/`）と解析（`analysis/`）は、深掘りする題材が決まった時点で追加する。
+## これまでの結果
+
+| 題材 | 結論 | ノート |
+|---|---|---|
+| 01. ⟨9,10,11⟩ を 640 回の乗算で | 実用にならない（加算を 1/6 にしても Strassen–Winograd に負ける） | `research/01-fmm-9x10x11.md` |
+| 02. SparseStack の定数 | **実用域に到達**：問題ごとの証明つきパラメータで、悪条件の最小二乗法を `dgels` より速く、擬似乱数を含めた保証つきで解く | `research/02-sparsestack-certificates.md` |
+| 03. 再乱択化 Walsh SRHT | 実用にならない（不等式そのものの定数が大きい） | `research/03-srht-certificates.md` |
 
 ## 環境
 
