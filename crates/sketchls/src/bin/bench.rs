@@ -1,6 +1,8 @@
 //! Benchmark: LAPACK `dgels` versus sketch-and-precondition LSQR with given (s, b) sketches.
 //!
-//! Usage: bench N D KIND S:B [S:B ...]
+//! Usage: bench N D KIND S:B[:Q] [S:B[:Q] ...]
+//!   With `:Q` the sketch uses the seeded GF(2^64) polynomial hash of degree < 4Q covered by
+//!   `SparseStackCert.certified_seeded` (seed from /dev/urandom) and the one-pass LSQR.
 //!   KIND = gauss (i.i.d. Gaussian) or coherent (Gaussian with 1% of rows scaled by 1e3 and
 //!   column scales spanning 1e-4..1), or illcond (G M with G Gaussian and M = diag(σ) Qᵀ for a random
 //!   orthogonal Q and σ spanning 1..1e-8, so κ(A) ≈ 1e8).
@@ -25,16 +27,30 @@ fn gaussians(n: usize, seed: u64) -> Vec<f64> {
     out
 }
 
+/// `k` uniformly random field elements (the polynomial coefficients) from the OS.
+fn urandom_seed(k: usize) -> Vec<u64> {
+    use std::io::Read;
+    let mut buf = vec![0u8; 8 * k];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .expect("cannot read /dev/urandom");
+    buf.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n: usize = args[1].parse().unwrap();
     let d: usize = args[2].parse().unwrap();
     let kind = args[3].as_str();
-    let configs: Vec<(usize, usize)> = args[4..]
+    let configs: Vec<(usize, usize, Option<usize>)> = args[4..]
         .iter()
         .map(|c| {
-            let (s, b) = c.split_once(':').unwrap();
-            (s.parse().unwrap(), b.parse().unwrap())
+            let f: Vec<usize> = c.split(':').map(|x| x.parse().unwrap()).collect();
+            (f[0], f[1], f.get(2).copied())
         })
         .collect();
     let threads = std::thread::available_parallelism()
@@ -140,16 +156,26 @@ fn main() {
         println!("normal_eq,,,,,,,{t_ne:.4},,{dx:.2e},{rr:.2e}");
     }
 
-    for ((s, b), variant) in configs.iter().flat_map(|&c| [(c, "sketch"), (c, "fused")]) {
+    let variants: Vec<(usize, usize, Option<usize>, &str)> = configs
+        .iter()
+        .flat_map(|&(s, b, q)| match q {
+            Some(_) => vec![(s, b, q, "seeded")],
+            None => vec![(s, b, q, "sketch"), (s, b, q, "fused")],
+        })
+        .collect();
+    for (s, b, q, variant) in variants {
         let m = s * b;
         let mut best: Option<(f64, f64, f64, lsqr::LsqrResult)> = None;
         for rep in 0..reps {
             let t0 = Instant::now();
-            let mut sa = sketch::apply(&a, n, d, s, b, 0xC0FFEE + rep as u64, threads);
+            let mut sa = match q {
+                Some(q) => sketch::apply_seeded(&a, n, d, s, b, &urandom_seed(4 * q), threads),
+                None => sketch::apply(&a, n, d, s, b, 0xC0FFEE + rep as u64, threads),
+            };
             let t1 = Instant::now();
             lapack::geqrf(m, d, &mut sa);
             let t2 = Instant::now();
-            let res = if variant == "fused" {
+            let res = if variant != "sketch" {
                 fused::lsqr_fused(&a, n, d, &sa, m, &rhs, 1e-14, 1000, threads)
             } else {
                 lsqr::lsqr(&a, n, d, &sa, m, &rhs, 1e-14, 1000)

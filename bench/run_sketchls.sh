@@ -17,10 +17,14 @@ cargo build --release -p sketchls
 # certified (d = 200, delta = 1/100; see lean-sparsestack/SparseStackCert/Instances.lean),
 # heuristic (no guarantee), and the universal rule of the upstream theorem.
 [ "$D" = 200 ] || echo "warning: the certified (s, b) pairs below are for d = 200 only" >&2
-CERT="16:742 32:211 32:675"
+# S:B:Q = certified parameters with the seeded GF(2^64) hash of degree < 4Q (certified_seeded):
+# the whole sketch, including its pseudo-randomness, is covered by the Lean theorem.
+SEEDED="8:4096:5 16:1024:6 32:256:7"
+CERT="16:742 32:675"
 HEUR="8:100 1:12000 2:6000 4:3000"
 RULE="180:151"
-# Each (s, b) runs twice: "sketch" (two gemv per LSQR step) and "fused" (one pass over A).
+# Each S:B runs twice: "sketch" (two gemv per LSQR step) and "fused" (one pass over A);
+# each S:B:Q runs once as "seeded" (one-pass LSQR).
 for kind in gauss coherent illcond; do
-  REPS=${REPS:-3} ./target/release/bench "$N" "$D" "$kind" $CERT $HEUR $RULE | tee "${OUT}_${kind}.csv"
+  REPS=${REPS:-3} ./target/release/bench "$N" "$D" "$kind" $SEEDED $CERT $HEUR $RULE | tee "${OUT}_${kind}.csv"
 done
