@@ -101,7 +101,11 @@ run_instance() {
       if [ "$HAVE_FLINT" = 1 ]; then
         MODULUS=$modulus FLINT_DEFAULT_ONLY=1 ./target/flint_mpoly_mul "$family" "$nvars" "$k" "$t" 1 "$terms" | tee -a "$OUT.csv"
       fi
-      MODULUS=$modulus ./target/release/sparsemul_bench "$family" "$nvars" "$k" "$t" 1 "$terms" | grep -v '^#' | tee -a "$OUT.csv"
+      # The output-sensitive method alone, then the automatic choice between it and the
+      # classical method (algorithm names sparsemul[_mod] and auto[_mod]).
+      for algo in sparse auto; do
+        ALGO=$algo MODULUS=$modulus ./target/release/sparsemul_bench "$family" "$nvars" "$k" "$t" 1 "$terms" | grep -v '^#' | tee -a "$OUT.csv"
+      done
     done
   done
 }

@@ -1,5 +1,8 @@
 """Summarize a bench/results/sparsemul_*.csv file: minimum over repetitions, speedup over FLINT.
 
+"sparse" is the output-sensitive method alone, "auto" the automatic choice between it and the
+classical method.
+
 Usage: python3 analysis/sparsemul_summary.py bench/results/sparsemul_vm.csv
 """
 import collections
@@ -18,7 +21,8 @@ def main(path):
         modulus = row.get("modulus") or NTT_PRIME
         key = (modulus, row["family"], row["nvars"], row["k"], row["len_f"], row["len_g"],
                row["len_h"], row["threads"])
-        algo = "flint" if row["algorithm"] == "default" else "ours"
+        name = row["algorithm"]
+        algo = "flint" if name == "default" else "auto" if name.startswith("auto") else "ours"
         t = float(row["seconds"])
         best.setdefault(key, {})
         best[key][algo] = min(best[key].get(algo, float("inf")), t)
@@ -29,16 +33,21 @@ def main(path):
     print(f"# {path}: repetitions {sorted(set(reps.values()))}, checksum mismatches: {bad}")
     worst = max(max(v) / min(v) for v in spread.values())
     print(f"# largest max/min over repetitions: {worst:.2f}")
-    print("modulus,family,nvars,k,threads,len_f,len_h,collision_ratio,flint_s,ours_s,speedup")
+    print("modulus,family,nvars,k,threads,len_f,len_h,collision_ratio,flint_s,sparse_s,auto_s,"
+          "speedup_sparse,speedup_auto")
     for key, v in best.items():
         modulus, family, nvars, k, lf, lg, lh, threads = key
         ratio = int(lf) * int(lg) / int(lh)
         flint = v.get("flint")
         ours = v.get("ours")
-        speedup = f"{flint / ours:.2f}" if flint and ours else ""
+        auto = v.get("auto")
         mod = "ntt" if modulus == NTT_PRIME else modulus
+
+        def ratio_to(x):
+            return f"{flint / x:.2f}" if flint and x else ""
+
         print(f"{mod},{family},{nvars},{k},{threads},{lf},{lh},{ratio:.1f},"
-              f"{flint if flint else ''},{ours if ours else ''},{speedup}")
+              f"{flint or ''},{ours or ''},{auto or ''},{ratio_to(ours)},{ratio_to(auto)}")
 
 
 if __name__ == "__main__":

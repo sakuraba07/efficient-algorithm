@@ -13,6 +13,7 @@
 //! one or two further NTT primes along (plain convolutions only), and the integer product is
 //! recovered by Chinese remaindering before the reduction modulo `p`.
 #![allow(clippy::needless_range_loop)]
+use crate::classical::{ModRing, NttRing, estimate_terms, mul_classical};
 use crate::field::{
     MONT_R, P1, P2, P3, Prime, Q, add, batch_inv, batch_inv_mont, mont, mul, sub, to_mont,
 };
@@ -38,6 +39,10 @@ pub struct Options {
     pub max_tables: usize,
     /// Assumed upper bound on the average number of terms in an unresolved bucket.
     pub multiplicity_cap: f64,
+    /// [`mul_auto`] uses the output-sensitive method when the estimated collision ratio
+    /// `#f * #g / #(f g)` is at least this (times a factor for extra primes), and multiplies out
+    /// all products otherwise.
+    pub threshold: f64,
     /// A table is kept for peeling only if at least this fraction of its buckets was empty.
     pub keep_empty_fraction: f64,
 }
@@ -51,6 +56,7 @@ impl Default for Options {
             verify: true,
             max_tables: 6,
             keep_empty_fraction: 0.05,
+            threshold: 40.0,
             multiplicity_cap: 2.4,
         }
     }
@@ -84,6 +90,11 @@ pub struct Stats {
     pub t_sort: f64,
     pub t_verify: f64,
     pub t_crt: f64,
+    pub t_estimate: f64,
+    pub t_classical: f64,
+    /// Set by [`mul_auto`]: the method used and the estimated number of terms of the product.
+    pub method: &'static str,
+    pub estimated_terms: f64,
 }
 
 #[derive(Debug)]
@@ -1371,6 +1382,127 @@ pub fn mul_sparse_mod(
     ))
 }
 
+/// Inputs with fewer products than this are always multiplied out.
+const AUTO_MIN_PRODUCTS: usize = 1 << 20;
+
+/// Chooses between the output-sensitive and the classical method. Returns `true` for the former.
+fn choose_sparse(
+    pf: &[u64],
+    pg: &[u64],
+    threshold: f64,
+    opts: &Options,
+    stats: &mut Stats,
+) -> bool {
+    let products = pf.len() * pg.len();
+    if products < AUTO_MIN_PRODUCTS {
+        stats.estimated_terms = f64::NAN;
+        return false;
+    }
+    let t0 = Instant::now();
+    let (terms, _) = estimate_terms(pf, pg, 16, opts.seed);
+    stats.t_estimate += t0.elapsed().as_secs_f64();
+    stats.estimated_terms = terms;
+    products as f64 / terms >= threshold
+}
+
+/// Product over the default field by whichever method is expected to be faster: the
+/// output-sensitive one ([`mul_sparse`]) when many products collide, the classical one otherwise.
+/// The number of terms of the product is estimated by multiplying out a few slices.
+pub fn mul_auto(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
+    assert_eq!(f.nvars, g.nvars);
+    let nvars = f.nvars;
+    let mut stats = Stats::default();
+    if f.is_empty() || g.is_empty() {
+        return Ok((
+            SparsePoly {
+                nvars,
+                exps: vec![],
+                coeffs: vec![],
+            },
+            stats,
+        ));
+    }
+    let layout = Layout::new(f, g)?;
+    let pf: Vec<u64> = f.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    let pg: Vec<u64> = g.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    if choose_sparse(&pf, &pg, opts.threshold, opts, &mut stats) {
+        let (h, mut st) = mul_sparse(f, g, opts)?;
+        st.t_estimate = stats.t_estimate;
+        st.estimated_terms = stats.estimated_terms;
+        st.method = "sparse";
+        return Ok((h, st));
+    }
+    let t0 = Instant::now();
+    let threads = opts.threads.max(1);
+    let (packed, coeffs) = mul_classical(&NttRing, &pf, &f.coeffs, &pg, &g.coeffs, threads);
+    let exps = unpack_exponents(&layout, &packed, threads);
+    stats.t_classical += t0.elapsed().as_secs_f64();
+    stats.method = "classical";
+    Ok((
+        SparsePoly {
+            nvars,
+            exps,
+            coeffs,
+        },
+        stats,
+    ))
+}
+
+/// [`mul_auto`] for coefficients modulo an arbitrary `p` (see [`mul_sparse_mod`]).
+pub fn mul_auto_mod(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    p: u64,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
+    assert_eq!(f.nvars, g.nvars);
+    let nvars = f.nvars;
+    let mut stats = Stats::default();
+    if f.is_empty() || g.is_empty() {
+        return Ok((
+            SparsePoly {
+                nvars,
+                exps: vec![],
+                coeffs: vec![],
+            },
+            stats,
+        ));
+    }
+    let layout = Layout::new(f, g)?;
+    let pf: Vec<u64> = f.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    let pg: Vec<u64> = g.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    // The output-sensitive method costs more with extra primes (measured: about 1.4 and 1.8
+    // times), so the break-even collision ratio is higher.
+    let bits = 2.0 * ((p - 1).max(1) as f64).log2() + (f.len().min(g.len()) as f64).log2() + 0.01;
+    let factor = if bits < 123.9 { 1.4 } else { 1.8 };
+    if bits < 185.9 && choose_sparse(&pf, &pg, opts.threshold * factor, opts, &mut stats) {
+        let (h, mut st) = mul_sparse_mod(f, g, p, opts)?;
+        st.t_estimate = stats.t_estimate;
+        st.estimated_terms = stats.estimated_terms;
+        st.method = "sparse";
+        return Ok((h, st));
+    }
+    let t0 = Instant::now();
+    let threads = opts.threads.max(1);
+    let ring = ModRing::new(p);
+    let (packed, coeffs) = mul_classical(&ring, &pf, &f.coeffs, &pg, &g.coeffs, threads);
+    let exps = unpack_exponents(&layout, &packed, threads);
+    stats.t_classical += t0.elapsed().as_secs_f64();
+    stats.method = "classical";
+    Ok((
+        SparsePoly {
+            nvars,
+            exps,
+            coeffs,
+        },
+        stats,
+    ))
+}
+
 /// Chinese remaindering (Garner's mixed radix form) followed by reduction modulo `p`: for every
 /// term, the integer below the product of the primes with the given residues, modulo `p`.
 fn crt_reduce<const E: usize>(c1: &[u64], extra: [&[u64]; E], p: u64, threads: usize) -> Vec<u64> {
@@ -1492,6 +1624,28 @@ mod tests {
         let g = add_constant_mod(&f, 1, p);
         let (h, _) = mul_sparse_mod(&f, &g, p, &Options::default()).unwrap();
         assert_eq!(h, mul_naive_mod(&f, &g, p));
+        // The automatic choice agrees with both methods.
+        for threshold in [0.0, f64::INFINITY] {
+            let opts = Options {
+                threshold,
+                ..Options::default()
+            };
+            let (a, st) = mul_auto_mod(&f, &g, p, &opts).unwrap();
+            assert_eq!(a, h);
+            assert_eq!(st.method, "classical"); // too few products to bother estimating
+        }
+        let q = power_of_linear(5, 9);
+        let (reference, _) = mul_sparse(&q, &q, &Options::default()).unwrap();
+        for (threshold, method) in [(0.0, "sparse"), (f64::INFINITY, "classical")] {
+            let opts = Options {
+                threshold,
+                threads: 2,
+                ..Options::default()
+            };
+            let (a, st) = mul_auto(&q, &q, &opts).unwrap();
+            assert_eq!(a, reference);
+            assert_eq!(st.method, method);
+        }
         // Coefficients that vanish modulo p: (x + 1)(x + p - 1) = x^2 + p x + (p - 1).
         let p = 97;
         let f = SparsePoly::from_terms_mod(1, vec![(vec![1], 1), (vec![0], 1)], p);

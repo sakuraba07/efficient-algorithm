@@ -3,9 +3,11 @@
 //! followed by a `#` comment line with the per-phase breakdown.
 //!
 //! With `MODULUS=p` in the environment the coefficients are taken modulo the prime `p` instead of
-//! the built-in NTT prime (algorithm name `sparsemul_mod`).
+//! the built-in NTT prime (algorithm name `sparsemul_mod`). `ALGO=auto` chooses between the
+//! output-sensitive and the classical method by the estimated collision ratio (`auto`, `auto_mod`);
+//! `ALGO=classical` forces the classical method.
 use sparsemul::field::Q;
-use sparsemul::mul::{Options, mul_sparse, mul_sparse_mod};
+use sparsemul::mul::{Options, mul_auto, mul_auto_mod, mul_sparse, mul_sparse_mod};
 use sparsemul::poly::{
     SplitMix, add_constant_mod, pearce_mod, power_of_linear_mod, random_poly_mod,
 };
@@ -30,6 +32,7 @@ fn main() {
     let repeats: usize = args.get(8).map_or(1, |s| s.parse().unwrap());
     let cap: f64 = args.get(9).map_or(2.4, |s| s.parse().unwrap());
 
+    let algo = std::env::var("ALGO").unwrap_or_else(|_| "sparse".into());
     let modulus: u64 = std::env::var("MODULUS").map_or(Q, |s| s.parse().unwrap());
     let (f, g) = if family == "pow" {
         let f = power_of_linear_mod(nvars, k, modulus);
@@ -53,13 +56,28 @@ fn main() {
             alpha,
             seed: 0x5EED + rep as u64,
             multiplicity_cap: cap,
+            threshold: if algo == "classical" {
+                f64::INFINITY
+            } else {
+                40.0
+            },
             ..Options::default()
         };
         let t0 = Instant::now();
-        let (h, st) = if modulus == Q {
-            mul_sparse(&f, &g, &opts).expect("multiplication failed")
-        } else {
-            mul_sparse_mod(&f, &g, modulus, &opts).expect("multiplication failed")
+        let (h, st) = match (algo.as_str(), modulus == Q) {
+            ("sparse", true) => mul_sparse(&f, &g, &opts),
+            ("sparse", false) => mul_sparse_mod(&f, &g, modulus, &opts),
+            (_, true) => mul_auto(&f, &g, &opts),
+            (_, false) => mul_auto_mod(&f, &g, modulus, &opts),
+        }
+        .expect("multiplication failed");
+        let name = match (algo.as_str(), modulus == Q) {
+            ("sparse", true) => "sparsemul",
+            ("sparse", false) => "sparsemul_mod",
+            ("classical", true) => "classical",
+            ("classical", false) => "classical_mod",
+            (_, true) => "auto",
+            (_, false) => "auto_mod",
         };
         let secs = t0.elapsed().as_secs_f64();
         println!(
@@ -67,11 +85,7 @@ fn main() {
             f.len(),
             g.len(),
             h.len(),
-            if modulus == Q {
-                "sparsemul"
-            } else {
-                "sparsemul_mod"
-            },
+            name,
             h.evaluate_mod(&point, modulus)
         );
         let rounds: Vec<String> = st
@@ -85,8 +99,12 @@ fn main() {
             })
             .collect();
         println!(
-            "# scale {:.3} tables {:.3} extra {:.3} crt {:.3} fill {:.3} fwd {:.3} pointwise {:.3} inv {:.3} subtract {:.3} \
+            "# method {} est_terms {:.0} estimate {:.3} classical {:.3} scale {:.3} tables {:.3} extra {:.3} crt {:.3} fill {:.3} fwd {:.3} pointwise {:.3} inv {:.3} subtract {:.3} \
              scan {:.3} peel {:.3} sort {:.3} verify {:.3} | rounds {}",
+            st.method,
+            st.estimated_terms,
+            st.t_estimate,
+            st.t_classical,
             st.t_scale,
             st.t_tables,
             st.t_extra,
