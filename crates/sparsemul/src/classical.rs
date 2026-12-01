@@ -314,7 +314,13 @@ fn slice_size(s: &Sorted) -> usize {
 
 /// Estimates the number of terms of the product by multiplying out a sample of slices.
 /// Returns `(estimated terms, products multiplied out)`.
-pub fn estimate_terms(pf: &[u64], pg: &[u64], samples: usize, seed: u64) -> (f64, usize) {
+pub fn estimate_terms(
+    pf: &[u64],
+    pg: &[u64],
+    samples: usize,
+    seed: u64,
+    threads: usize,
+) -> (f64, usize) {
     let ring = NttRing;
     let ones_f = vec![1u64; pf.len()];
     let ones_g = vec![1u64; pg.len()];
@@ -332,14 +338,31 @@ pub fn estimate_terms(pf: &[u64], pg: &[u64], samples: usize, seed: u64) -> (f64
             .map(|_| (rng.next() % count as u64) as usize)
             .collect()
     };
-    let mut scratch = Scratch::default();
-    let (mut products, mut distinct) = (0usize, 0usize);
-    for k in picks {
-        let mut lo = window_starts(&s, cuts[k]);
-        let (p, d) = process_slice(&ring, &s, &mut lo, cuts[k], cuts[k + 1], &mut scratch, None);
-        products += p;
-        distinct += d;
-    }
+    let (s_ref, cuts_ref, ring_ref) = (&s, &cuts, &ring);
+    let chunk = picks.len().div_ceil(threads.max(1)).max(1);
+    let counts: Vec<(usize, usize)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = picks
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut scratch = Scratch::default();
+                    let (mut products, mut distinct) = (0usize, 0usize);
+                    for &k in part {
+                        let (a, b) = (cuts_ref[k], cuts_ref[k + 1]);
+                        let mut lo = window_starts(s_ref, a);
+                        let (p, d) =
+                            process_slice(ring_ref, s_ref, &mut lo, a, b, &mut scratch, None);
+                        products += p;
+                        distinct += d;
+                    }
+                    (products, distinct)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let products: usize = counts.iter().map(|c| c.0).sum();
+    let distinct: usize = counts.iter().map(|c| c.1).sum();
     if products == 0 {
         return (total as f64, 0);
     }
@@ -466,7 +489,7 @@ mod tests {
                 .iter()
                 .flat_map(|a| pg.iter().map(move |b| a + b))
                 .collect();
-            let (est, products) = estimate_terms(&pf, &pg, usize::MAX, 1);
+            let (est, products) = estimate_terms(&pf, &pg, usize::MAX, 1, 2);
             assert_eq!(products, pf.len() * pg.len());
             assert_eq!(est.round() as usize, sums.len());
         }

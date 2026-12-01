@@ -1399,7 +1399,7 @@ fn choose_sparse(
         return false;
     }
     let t0 = Instant::now();
-    let (terms, _) = estimate_terms(pf, pg, 16, opts.seed);
+    let (terms, _) = estimate_terms(pf, pg, 16, opts.seed, opts.threads);
     stats.t_estimate += t0.elapsed().as_secs_f64();
     stats.estimated_terms = terms;
     products as f64 / terms >= threshold
