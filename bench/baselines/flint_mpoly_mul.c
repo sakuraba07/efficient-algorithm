@@ -7,6 +7,7 @@
  *   FAMILY = rand   : f, g = TERMS random monomials of total degree <= K
  * Prints one CSV line per algorithm:
  *   family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check
+ * With FLINT_DEFAULT_ONLY=1 in the environment only nmod_mpoly_mul (FLINT's own choice) is run.
  * eval_check is h evaluated at a fixed pseudo-random point (to cross-check implementations).
  */
 #include <flint/flint.h>
@@ -113,7 +114,8 @@ int main(int argc, char **argv)
     for (slong i = 0; i < nvars; i++) pt[i] = splitmix(&s) % PRIME;
 
     const char *names[3] = {"default", "johnson", "heap_threaded"};
-    for (int a = 0; a < 3; a++)
+    int only_default = getenv("FLINT_DEFAULT_ONLY") != NULL;
+    for (int a = 0; a < (only_default ? 1 : 3); a++)
     {
         if (a == 1 && threads > 1) continue; /* johnson is single-threaded */
         double t0 = now();

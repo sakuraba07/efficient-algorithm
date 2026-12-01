@@ -1,5 +1,5 @@
 //! Sparse multivariate polynomials over the field modulo [`Q`], and test instance generators.
-use crate::field::{Q, add, inv, mul};
+use crate::field::{Q, add, inv, mont, mul, to_mont};
 
 /// A sparse polynomial: term `i` has coefficient `coeffs[i]` and exponent vector
 /// `exps[i * nvars..(i + 1) * nvars]`. Exponent vectors are distinct and coefficients are nonzero.
@@ -81,8 +81,9 @@ impl SparsePoly {
             .iter()
             .zip(&maxd)
             .map(|(&x, &d)| {
+                // Powers in Montgomery form: one Montgomery product per use.
                 let mut t = Vec::with_capacity(d as usize + 1);
-                let mut acc = 1u64;
+                let mut acc = to_mont(1);
                 for _ in 0..=d {
                     t.push(acc);
                     acc = mul(acc, x);
@@ -105,7 +106,7 @@ impl SparsePoly {
                             let mut term = c;
                             for (j, &ej) in e.iter().enumerate() {
                                 if ej != 0 {
-                                    term = mul(term, tables[j][ej as usize]);
+                                    term = mont(term, tables[j][ej as usize]);
                                 }
                             }
                             total = add(total, term);

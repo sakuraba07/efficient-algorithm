@@ -12,10 +12,10 @@
 flake.nix / flake.lock   開発環境（aarch64-linux / aarch64-darwin / x86_64-linux）
 lean/                    Lean 4 + Mathlib（パッケージ名 EfficientAlgorithm。版は lean-toolchain と lake-manifest.json で固定）
 lean-sparsestack/        SparseStack の問題ごとの証明つきパラメータ（上流の証明に合わせて Lean v4.33）
-survey/                  Lean 検証済み成果のカタログ（survey/catalog.md）
+survey/                  Lean 検証済み成果のカタログ（survey/catalog.md）。査読済みの候補の評価は research/05
 research/                題材ごとの研究ノート（結論と根拠）
 analysis/                解析スクリプト（Python）
-crates/                  Rust の実装（crates/sketchls：スケッチ前処理つき最小二乗法）
+crates/                  Rust の実装（crates/sketchls：スケッチ前処理つき最小二乗法、crates/sparsemul：疎多項式乗算）
 bench/                   計測スクリプトと結果（正式な数値は macOS ネイティブ）
 ```
 
@@ -26,6 +26,8 @@ bench/                   計測スクリプトと結果（正式な数値は mac
 | 01. ⟨9,10,11⟩ を 640 回の乗算で | 実用にならない（加算を 1/6 にしても Strassen–Winograd に負ける） | `research/01-fmm-9x10x11.md` |
 | 02. SparseStack の定数 | **実用域に到達**：問題ごとの証明つきパラメータで、悪条件の最小二乗法を `dgels` より速く、擬似乱数を含めた保証つきで解く | `research/02-sparsestack-certificates.md` |
 | 03. 再乱択化 Walsh SRHT | 実用にならない（不等式そのものの定数が大きい） | `research/03-srht-certificates.md` |
+| 04. 出力サイズに依存する疎多項式乗算 | **実用域に到達**：衝突の多い多変数の積で、FLINT の疎多項式乗算より 2〜25 倍速い（VM の参考値。衝突の少ない積では FLINT のほうが速い） | `research/04-sparse-polynomial-multiplication.md` |
+| 05. 題材の選別（2026-12） | AI が証明した漸近的な成果、ソートの壁を破る最短経路、モジュラ合成は見送り | `research/05-screening-2026-12.md` |
 
 ## 環境
 

@@ -4,7 +4,7 @@
 //! transform expects that order, so no bit-reversal pass is needed for convolutions. Each block of
 //! the evaluation tree uses a single twiddle factor, and the recursion is depth-first so that small
 //! blocks stay in cache. Values are kept lazily reduced (Harvey's butterflies).
-use crate::field::{Q, inv, mul, mul_shoup, pow, root_of_unity, shoup};
+use crate::field::{Q, add, inv, mont, mul, mul_shoup, pow, root_of_unity, shoup, to_mont};
 
 const TWO_Q: u64 = 2 * Q;
 /// Blocks up to this length are transformed layer by layer.
@@ -35,9 +35,7 @@ impl Tables {
             let (inv_level, ir) = inv_rest.split_at_mut(m);
             fwd_rest = fr;
             inv_rest = ir;
-            let w = root_of_unity(d + 1);
-            fill_level(fwd_level, w, d, threads);
-            fill_level(inv_level, inv(w), d, threads);
+            fill_level(fwd_level, inv_level, root_of_unity(d + 1), d, threads);
         }
         Tables {
             log_max,
@@ -60,6 +58,57 @@ impl Tables {
     pub fn forward_par(&self, a: &mut [u64], threads: usize) {
         assert!(a.len().is_power_of_two() && a.len() <= 1 << self.log_max);
         self.fwd_par(a, 1, threads);
+    }
+
+    /// Forward transform of a sparse input given as `(position, value)` pairs (positions may
+    /// repeat; values below `Q`). `dst` must be zero on entry. The top levels of the evaluation
+    /// tree are skipped: the term `c x^j` is written directly into every block of a deeper level,
+    /// which costs `terms * blocks` products instead of full passes over the array.
+    pub fn forward_sparse(&self, dst: &mut [u64], terms: &[(u32, u64)], threads: usize) {
+        let n = dst.len();
+        assert!(n.is_power_of_two() && n <= 1 << self.log_max);
+        let log_n = n.trailing_zeros();
+        // Deepest level d with terms * 2^d <= n / 8, keeping blocks of at least BASE_LEN.
+        let mut d = 0u32;
+        while (n >> (d + 1)) >= BASE_LEN && (terms.len() << (d + 1)) <= n / 8 {
+            d += 1;
+        }
+        if d == 0 {
+            for &(pos, val) in terms {
+                let slot = &mut dst[pos as usize];
+                *slot = add(*slot, val);
+            }
+            return self.forward_par(dst, threads);
+        }
+        let blocks = 1usize << d;
+        let block_len = n >> d;
+        let log_block = log_n - d;
+        // Block i is the input modulo x^block_len - c_i with c_i = w^{bitrev_d(i)}, w a primitive
+        // 2^d-th root of unity: x^j becomes c_i^{j / block_len} x^{j mod block_len}.
+        let w = to_mont(root_of_unity(d));
+        let mut powers = vec![to_mont(1); blocks];
+        for k in 1..blocks {
+            powers[k] = mont(powers[k - 1], w);
+        }
+        let powers = &powers;
+        let per_thread = blocks.div_ceil(threads.max(1));
+        std::thread::scope(|scope| {
+            for (t, part) in dst.chunks_mut(per_thread * block_len).enumerate() {
+                scope.spawn(move || {
+                    for (off, block) in part.chunks_mut(block_len).enumerate() {
+                        let i = t * per_thread + off;
+                        let e = ((i as u64).reverse_bits() >> (64 - d)) as usize;
+                        for &(pos, val) in terms {
+                            let q = (pos as usize) >> log_block;
+                            let rho = (pos as usize) & (block_len - 1);
+                            let v = mont(val, powers[(e * q) & (blocks - 1)]);
+                            block[rho] = add(block[rho], v);
+                        }
+                        self.fwd_rec(block, blocks + i);
+                    }
+                });
+            }
+        });
     }
 
     fn fwd_par(&self, a: &mut [u64], node: usize, threads: usize) {
@@ -156,32 +205,50 @@ impl Tables {
     }
 }
 
-/// Fills one level of a twiddle table: entry `i` is `w^{bitrev_d(i)}` with its Shoup constant.
-fn fill_level(level: &mut [(u64, u64)], w: u64, d: u32, threads: usize) {
-    let m = level.len();
+/// Fills one level of the twiddle tables: entry `i` is `w^{bitrev_d(i)}` (forward) and its
+/// inverse, each with its Shoup constant. `w` is a primitive `2m`-th root for `m = level.len()`.
+fn fill_level(
+    fwd: &mut [(u64, u64)],
+    inv_level: &mut [(u64, u64)],
+    w: u64,
+    d: u32,
+    threads: usize,
+) {
+    let m = fwd.len();
     let threads = if m < 1 << 14 { 1 } else { threads.max(1) };
     let chunk = m.div_ceil(threads);
-    // Powers of w in natural order, then permuted.
-    let mut pw = vec![1u64; m];
+    // Powers of w with their Shoup constants, in natural order.
+    let mut pw = vec![(1u64, 0u64); m];
+    let w_mont = to_mont(w);
     std::thread::scope(|scope| {
         for (k, part) in pw.chunks_mut(chunk).enumerate() {
             scope.spawn(move || {
                 let mut acc = pow(w, (k * chunk) as u64);
                 for x in part.iter_mut() {
-                    *x = acc;
-                    acc = mul(acc, w);
+                    *x = (acc, shoup(acc));
+                    acc = mont(acc, w_mont);
                 }
             });
         }
     });
     let pw = &pw;
     std::thread::scope(|scope| {
-        for (k, part) in level.chunks_mut(chunk).enumerate() {
+        for (k, (fpart, ipart)) in fwd
+            .chunks_mut(chunk)
+            .zip(inv_level.chunks_mut(chunk))
+            .enumerate()
+        {
             scope.spawn(move || {
-                for (off, slot) in part.iter_mut().enumerate() {
+                for (off, (f, g)) in fpart.iter_mut().zip(ipart.iter_mut()).enumerate() {
                     let i = (k * chunk + off) as u64;
-                    let v = pw[(i.reverse_bits() >> (64 - d)) as usize];
-                    *slot = (v, shoup(v));
+                    let e = (i.reverse_bits() >> (64 - d)) as usize;
+                    *f = pw[e];
+                    // w^{-e} = -w^{m - e}, and the Shoup constant of Q - u is !shoup(u).
+                    *g = if e == 0 {
+                        pw[0]
+                    } else {
+                        (Q - pw[m - e].0, !pw[m - e].1)
+                    };
                 }
             });
         }
@@ -265,6 +332,20 @@ mod tests {
             } else {
                 None
             };
+            // Sparse forward transform against the dense one.
+            if log_n >= 13 {
+                let terms: Vec<(u32, u64)> =
+                    (0..40).map(|k| ((rnd() % n as u64) as u32, a[k])).collect();
+                let mut dense = vec![0u64; n];
+                for &(pos, val) in &terms {
+                    dense[pos as usize] = crate::field::add(dense[pos as usize], val);
+                }
+                tables.forward(&mut dense);
+                let mut sparse = vec![0u64; n];
+                tables.forward_sparse(&mut sparse, &terms, 2);
+                let same = dense.iter().zip(&sparse).all(|(x, y)| x % Q == y % Q);
+                assert!(same, "sparse forward, n = {n}");
+            }
             let (mut fa, mut fb) = (a.clone(), b.clone());
             tables.forward(&mut fa);
             tables.forward_par(&mut fb, 3);

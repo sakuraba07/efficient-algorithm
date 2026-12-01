@@ -87,6 +87,37 @@ pub fn batch_inv(xs: &mut [u64]) {
     }
 }
 
+/// `2^64 mod Q`: multiplying by it (with [`mul`]) converts to Montgomery form.
+pub const MONT_R: u64 = ((1u128 << 64) % Q as u128) as u64;
+
+/// Converts `a` to Montgomery form `a * 2^64 mod Q`, so that `mont(x, to_mont(a)) = x * a`.
+#[inline(always)]
+pub fn to_mont(a: u64) -> u64 {
+    mont(a, R2)
+}
+
+/// Replaces every element `x` (nonzero, below `Q`) by `x^{-1} * 2^64 mod Q`, so that
+/// `mont(y, result) = y / x`. Three Montgomery products per element and one field inversion.
+pub fn batch_inv_mont(xs: &mut [u64], scratch: &mut Vec<u64>) {
+    if xs.is_empty() {
+        return;
+    }
+    // prefix[i] = x_0 ... x_{i-1} / 2^(64 i)
+    scratch.clear();
+    let mut acc = 1u64;
+    for &x in xs.iter() {
+        scratch.push(acc);
+        acc = mont(acc, x);
+    }
+    // Invariant: inv_acc = (x_0 ... x_i / 2^(64 (i + 1)))^{-1} * 2^64.
+    let mut inv_acc = mul(inv(acc), MONT_R);
+    for i in (0..xs.len()).rev() {
+        let x = xs[i];
+        xs[i] = mont(scratch[i], inv_acc);
+        inv_acc = mont(inv_acc, x);
+    }
+}
+
 /// Shoup constant `floor(w * 2^64 / Q)` for a fixed multiplier `w < Q`.
 #[inline]
 pub fn shoup(w: u64) -> u64 {
@@ -131,6 +162,15 @@ mod tests {
         for (x, y) in v.iter().zip(&orig) {
             assert_eq!(mul(*x, *y), 1);
         }
+        let mut v = vec![3, a, b, 77, 1];
+        let orig = v.clone();
+        batch_inv_mont(&mut v, &mut Vec::new());
+        for (x, y) in v.iter().zip(&orig) {
+            assert_eq!(mont(*y, *x), 1);
+            assert_eq!(mont(a, *x), mul(a, inv(*y)));
+        }
+        assert_eq!(mont(a, to_mont(b)), mul(a, b));
+        assert_eq!(to_mont(1), MONT_R);
         let z = root_of_unity(10);
         assert_eq!(pow(z, 1 << 10), 1);
         assert_ne!(pow(z, 1 << 9), 1);

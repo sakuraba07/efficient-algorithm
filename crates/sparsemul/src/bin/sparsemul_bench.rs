@@ -23,6 +23,7 @@ fn main() {
     let terms: usize = args.get(6).map_or(10000, |s| s.parse().unwrap());
     let alpha: f64 = args.get(7).map_or(1.0, |s| s.parse().unwrap());
     let repeats: usize = args.get(8).map_or(1, |s| s.parse().unwrap());
+    let cap: f64 = args.get(9).map_or(2.4, |s| s.parse().unwrap());
 
     let (f, g) = if family == "pow" {
         let f = power_of_linear(nvars, k);
@@ -45,6 +46,7 @@ fn main() {
             threads,
             alpha,
             seed: 0x5EED + rep as u64,
+            multiplicity_cap: cap,
             ..Options::default()
         };
         let t0 = Instant::now();

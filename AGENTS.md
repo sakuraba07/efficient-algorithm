@@ -55,6 +55,7 @@ nix develop -c gh run list       # CI の結果確認（gh は devShell の中�
 | `lean-sparsestack/` | 上流の SparseStack 証明に依存する別パッケージ（Lean v4.33 固定）。`Vendor/` は上流からの移植（MIT、出典をヘッダーに記載） |
 | `research/` | 題材ごとの研究ノート。結論・根拠・計測の出典ファイルを書く |
 | `crates/` | Rust の実装。CI（`.github/workflows/rust.yml`）で fmt、clippy（警告はエラー）、テスト |
+| `bench/baselines/` | 比較相手を同じ入力で動かすための小さなプログラム（C）。計測スクリプトがビルドする |
 | `bench/results/` | 計測結果。VM の結果はファイル名に `vm` を含め、参考値として扱う |
 | `survey/catalog.md` | Lean 検証済み成果のカタログ。**手作業で評価している** |
 | `survey/data/` | 取得データと自動生成の索引。**手で編集しない**（スクリプトで再生成する） |

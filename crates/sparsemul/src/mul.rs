@@ -8,7 +8,7 @@
 //! every table built so far, which may isolate further terms (peeling, as in invertible Bloom
 //! lookup tables); what is left is resolved with fresh, smaller tables. The result is finally
 //! checked by evaluating both sides at a random point.
-use crate::field::{Q, add, batch_inv, mont, mul, pow, sub};
+use crate::field::{MONT_R, Q, add, batch_inv, batch_inv_mont, mont, mul, sub, to_mont};
 use crate::ntt::{Tables, reduce_2q};
 use crate::poly::{SparsePoly, SplitMix};
 use std::time::Instant;
@@ -25,6 +25,8 @@ pub struct Options {
     pub verify: bool,
     /// Number of tables kept for peeling.
     pub max_tables: usize,
+    /// Assumed upper bound on the average number of terms in an unresolved bucket.
+    pub multiplicity_cap: f64,
     /// A table is kept for peeling only if at least this fraction of its buckets was empty.
     pub keep_empty_fraction: f64,
 }
@@ -38,6 +40,7 @@ impl Default for Options {
             verify: true,
             max_tables: 6,
             keep_empty_fraction: 0.05,
+            multiplicity_cap: 2.4,
         }
     }
 }
@@ -228,25 +231,22 @@ fn run_parallel<'a>(threads: usize, jobs: Vec<Box<dyn FnOnce() + Send + 'a>>) {
     });
 }
 
-fn fill_table(
-    poly: &SparsePoly,
-    coeffs: &[u64],
-    packed: &[u64],
-    r: &[u64],
-    mask: u64,
-    plain: &mut [u64],
-    weighted: &mut [u64],
-) {
+/// Hashed images of a polynomial: `(bucket, c)` and `(bucket, c * e)` for every term `c x^e`.
+type Hashed = (Vec<(u32, u64)>, Vec<(u32, u64)>);
+
+fn hashed_terms(poly: &SparsePoly, coeffs: &[u64], packed: &[u64], r: &[u64], mask: u64) -> Hashed {
+    let mut plain = Vec::with_capacity(poly.len());
+    let mut weighted = Vec::with_capacity(poly.len());
     for (i, e) in poly.exps.chunks_exact(poly.nvars).enumerate() {
         let mut h = 0u64;
         for (ej, rj) in e.iter().zip(r) {
             h = h.wrapping_add((*ej as u64).wrapping_mul(*rj));
         }
-        let idx = (h & mask) as usize;
-        let c = coeffs[i];
-        plain[idx] = add(plain[idx], c);
-        weighted[idx] = add(weighted[idx], mul(c, packed[i]));
+        let idx = (h & mask) as u32;
+        plain.push((idx, coeffs[i]));
+        weighted.push((idx, mul(coeffs[i], packed[i])));
     }
+    (plain, weighted)
 }
 
 /// One hashed image of the residual product: bucket `i` holds the sum of `c` (in `plain`) and of
@@ -258,7 +258,44 @@ struct Table {
     mask: u64,
 }
 
+/// Pointwise products in the transform domain: `a <- a * b` and, if given, `a1 <- a1 * b + a * b1`
+/// (results carry a Montgomery factor).
+fn pointwise(a: &mut [u64], a1: Option<&mut [u64]>, b: &[u64], b1: &[u64], threads: usize) {
+    let chunk = a.len().div_ceil(threads.max(1)).max(1);
+    match a1 {
+        None => std::thread::scope(|scope| {
+            for (a, b) in a.chunks_mut(chunk).zip(b.chunks(chunk)) {
+                scope.spawn(move || {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x = mont(reduce_2q(*x), reduce_2q(*y));
+                    }
+                });
+            }
+        }),
+        Some(a1) => std::thread::scope(|scope| {
+            for ((a, a1), (b, b1)) in a
+                .chunks_mut(chunk)
+                .zip(a1.chunks_mut(chunk))
+                .zip(b.chunks(chunk).zip(b1.chunks(chunk)))
+            {
+                scope.spawn(move || {
+                    for i in 0..a.len() {
+                        let (x, x1) = (reduce_2q(a[i]), reduce_2q(a1[i]));
+                        let (y, y1) = (reduce_2q(b[i]), reduce_2q(b1[i]));
+                        a[i] = mont(x, y);
+                        a1[i] = add(mont(x1, y), mont(x, y1));
+                    }
+                });
+            }
+        }),
+    }
+}
+
 /// Builds the table of the full product `f * g` for the hash `r` (length `2^log_n`).
+///
+/// With `probe`, the plain product is computed first and the function returns `Err(empty)` if
+/// fewer than 16 buckets are empty (the table is too small to be useful), before spending the
+/// other half of the work.
 #[allow(clippy::too_many_arguments)]
 fn product_table(
     f: &SparsePoly,
@@ -276,66 +313,57 @@ fn product_table(
 ) -> Result<Table, usize> {
     let n = 1usize << log_n;
     let mask = (n - 1) as u64;
-    let mont_r = pow(2, 64);
     let t0 = Instant::now();
-    let (mut a, mut a1, mut b, mut b1) =
-        (vec![0u64; n], vec![0u64; n], vec![0u64; n], vec![0u64; n]);
-    {
-        let r = &r;
-        let (a, a1, b, b1) = (&mut a, &mut a1, &mut b, &mut b1);
-        run_parallel(
-            threads,
-            vec![
-                Box::new(move || fill_table(f, cf, pf, r, mask, a, a1)),
-                Box::new(move || fill_table(g, cg, pg, r, mask, b, b1)),
-            ],
-        );
-    }
+    let ((hf, hf1), (hg, hg1)) = (
+        hashed_terms(f, cf, pf, &r, mask),
+        hashed_terms(g, cg, pg, &r, mask),
+    );
+    let (mut a, mut b) = (vec![0u64; n], vec![0u64; n]);
     stats.t_fill += t0.elapsed().as_secs_f64();
 
     if probe {
-        // The output size is still unknown: compute the plain product first, and spend the
-        // other half of the work only if the table is not saturated.
         let t0 = Instant::now();
         let per = threads.div_ceil(2).max(1);
         {
-            let (a, b) = (&mut a, &mut b);
+            let (a, b, hf, hg) = (&mut a, &mut b, &hf, &hg);
             run_parallel(
                 threads,
                 vec![
-                    Box::new(move || tb.forward_par(a, per)),
-                    Box::new(move || tb.forward_par(b, per)),
+                    Box::new(move || tb.forward_sparse(a, hf, per)),
+                    Box::new(move || tb.forward_sparse(b, hg, per)),
                 ],
             );
         }
-        let mut c: Vec<u64> = a
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| mont(reduce_2q(*x), reduce_2q(*y)))
-            .collect();
-        tb.inverse_par(&mut c, mont_r, threads);
+        stats.t_forward += t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        let mut c = a.clone();
+        pointwise(&mut c, None, &b, &[], threads);
+        tb.inverse_par(&mut c, MONT_R, threads);
+        stats.t_inverse += t0.elapsed().as_secs_f64();
         let empty = c.iter().filter(|x| **x == 0).count();
         if empty < 16 {
-            stats.t_forward += t0.elapsed().as_secs_f64();
             return Err(empty);
         }
+        let t0 = Instant::now();
+        let (mut a1, mut b1) = (vec![0u64; n], vec![0u64; n]);
         {
-            let (a1, b1) = (&mut a1, &mut b1);
+            let (a1, b1, hf1, hg1) = (&mut a1, &mut b1, &hf1, &hg1);
             run_parallel(
                 threads,
                 vec![
-                    Box::new(move || tb.forward_par(a1, per)),
-                    Box::new(move || tb.forward_par(b1, per)),
+                    Box::new(move || tb.forward_sparse(a1, hf1, per)),
+                    Box::new(move || tb.forward_sparse(b1, hg1, per)),
                 ],
             );
         }
-        for i in 0..n {
-            let (x, x1) = (reduce_2q(a[i]), reduce_2q(a1[i]));
-            let (y, y1) = (reduce_2q(b[i]), reduce_2q(b1[i]));
-            a1[i] = add(mont(x1, y), mont(x, y1));
-        }
-        tb.inverse_par(&mut a1, mont_r, threads);
         stats.t_forward += t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        pointwise(&mut a, Some(&mut a1), &b, &b1, threads);
+        drop(a);
+        drop(b);
+        drop(b1);
+        tb.inverse_par(&mut a1, MONT_R, threads);
+        stats.t_inverse += t0.elapsed().as_secs_f64();
         return Ok(Table {
             plain: c,
             weighted: a1,
@@ -345,43 +373,26 @@ fn product_table(
     }
 
     let t0 = Instant::now();
+    let (mut a1, mut b1) = (vec![0u64; n], vec![0u64; n]);
     {
         // Four transforms: spread the threads over them.
         let per = threads.div_ceil(4).max(1);
         let (a, a1, b, b1) = (&mut a, &mut a1, &mut b, &mut b1);
+        let (hf, hf1, hg, hg1) = (&hf, &hf1, &hg, &hg1);
         run_parallel(
             threads,
             vec![
-                Box::new(move || tb.forward_par(a, per)),
-                Box::new(move || tb.forward_par(a1, per)),
-                Box::new(move || tb.forward_par(b, per)),
-                Box::new(move || tb.forward_par(b1, per)),
+                Box::new(move || tb.forward_sparse(a, hf, per)),
+                Box::new(move || tb.forward_sparse(a1, hf1, per)),
+                Box::new(move || tb.forward_sparse(b, hg, per)),
+                Box::new(move || tb.forward_sparse(b1, hg1, per)),
             ],
         );
     }
     stats.t_forward += t0.elapsed().as_secs_f64();
 
-    // Pointwise: a <- a * b, a1 <- a1 * b + a * b1 (both carry a Montgomery factor).
     let t0 = Instant::now();
-    {
-        let chunk = n.div_ceil(threads).max(1);
-        let jobs: Vec<Box<dyn FnOnce() + Send>> = a
-            .chunks_mut(chunk)
-            .zip(a1.chunks_mut(chunk))
-            .zip(b.chunks(chunk).zip(b1.chunks(chunk)))
-            .map(|((a, a1), (b, b1))| {
-                Box::new(move || {
-                    for i in 0..a.len() {
-                        let (x, x1) = (reduce_2q(a[i]), reduce_2q(a1[i]));
-                        let (y, y1) = (reduce_2q(b[i]), reduce_2q(b1[i]));
-                        a[i] = mont(x, y);
-                        a1[i] = add(mont(x1, y), mont(x, y1));
-                    }
-                }) as Box<dyn FnOnce() + Send>
-            })
-            .collect();
-        run_parallel(threads, jobs);
-    }
+    pointwise(&mut a, Some(&mut a1), &b, &b1, threads);
     drop(b);
     drop(b1);
     stats.t_pointwise += t0.elapsed().as_secs_f64();
@@ -393,8 +404,8 @@ fn product_table(
         run_parallel(
             threads,
             vec![
-                Box::new(move || tb.inverse_par(a, mont_r, per)),
-                Box::new(move || tb.inverse_par(a1, mont_r, per)),
+                Box::new(move || tb.inverse_par(a, MONT_R, per)),
+                Box::new(move || tb.inverse_par(a1, MONT_R, per)),
             ],
         );
     }
@@ -407,37 +418,100 @@ fn product_table(
     })
 }
 
-/// Removes the known terms from a fresh table. Each thread owns a contiguous range of buckets.
-fn subtract_known(table: &mut Table, known: &[(u64, u64)], layout: &Layout, threads: usize) {
+/// Removes `terms` from a table. With `collect`, returns the buckets it touched that are still
+/// nonzero.
+///
+/// Large batches are first partitioned by bucket range, so that the updates of one partition stay
+/// in cache; each thread then owns a contiguous range of partitions.
+fn remove_terms(
+    table: &mut Table,
+    terms: &[(u64, u64)],
+    layout: &Layout,
+    threads: usize,
+    collect: bool,
+) -> Vec<u32> {
     let n = table.plain.len();
-    let chunk = n.div_ceil(threads.max(1));
+    let log_n = n.trailing_zeros();
     let (r, mask) = (&table.r, table.mask);
-    std::thread::scope(|scope| {
-        for (k, (plain, weighted)) in table
-            .plain
-            .chunks_mut(chunk)
-            .zip(table.weighted.chunks_mut(chunk))
-            .enumerate()
-        {
-            scope.spawn(move || {
-                let lo = k * chunk;
-                for &(p, c) in known {
-                    let idx = (layout.hash(p, r, mask) as usize).wrapping_sub(lo);
-                    if idx < plain.len() {
-                        plain[idx] = sub(plain[idx], c);
-                        weighted[idx] = sub(weighted[idx], mul(c, p));
-                    }
-                }
-            });
+    let mut touched = Vec::new();
+    if terms.len() < 1 << 14 || log_n <= 16 {
+        for &(p, c) in terms {
+            let i = layout.hash(p, r, mask) as usize;
+            table.plain[i] = sub(table.plain[i], c);
+            table.weighted[i] = sub(table.weighted[i], mul(c, p));
+            if collect && table.plain[i] != 0 {
+                touched.push(i as u32);
+            }
         }
-    });
+        return touched;
+    }
+    let threads = threads.max(1);
+    let part_bits = (log_n - 15).min(10);
+    let parts = 1usize << part_bits;
+    let shift = log_n - part_bits;
+    let parts_per_thread = parts.div_ceil(threads);
+    for batch in terms.chunks(1 << 22) {
+        let chunk = batch.len().div_ceil(threads);
+        let buffers: Vec<Vec<Vec<(u32, u64, u64)>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut local: Vec<Vec<(u32, u64, u64)>> = (0..parts)
+                            .map(|_| Vec::with_capacity(part.len() / parts * 5 / 4 + 16))
+                            .collect();
+                        for &(p, c) in part {
+                            let i = layout.hash(p, r, mask);
+                            local[(i >> shift) as usize].push((i as u32, c, mul(c, p)));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let buffers = &buffers;
+        let span = parts_per_thread << shift;
+        let found: Vec<Vec<u32>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = table
+                .plain
+                .chunks_mut(span)
+                .zip(table.weighted.chunks_mut(span))
+                .enumerate()
+                .map(|(t, (plain, weighted))| {
+                    scope.spawn(move || {
+                        let lo = t * span;
+                        let mut touched = Vec::new();
+                        let first = t * parts_per_thread;
+                        for k in first..(first + parts_per_thread).min(parts) {
+                            for local in buffers {
+                                for &(i, c, cp) in &local[k] {
+                                    let j = i as usize - lo;
+                                    plain[j] = sub(plain[j], c);
+                                    weighted[j] = sub(weighted[j], cp);
+                                    if collect && plain[j] != 0 {
+                                        touched.push(i);
+                                    }
+                                }
+                            }
+                        }
+                        touched
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for part in found {
+            touched.extend(part);
+        }
+    }
+    touched
 }
 
 /// A term found alone in a bucket: `(packed exponent, coefficient, bucket)`.
 type Found = (u64, u64, u32);
 
-/// Scans a table: returns the terms sitting alone in a bucket as `(packed exponent, coefficient,
-/// bucket)`, plus the number of empty buckets.
+/// Scans a table: returns the terms sitting alone in a bucket, plus the number of empty buckets.
 fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, usize) {
     let n = table.plain.len();
     let chunk = n.div_ceil(threads.max(1));
@@ -455,6 +529,7 @@ fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, us
                     let mut empty = 0usize;
                     let mut idxs: Vec<u32> = Vec::with_capacity(4096);
                     let mut invs: Vec<u64> = Vec::with_capacity(4096);
+                    let mut scratch: Vec<u64> = Vec::with_capacity(4096);
                     // Batches small enough to stay in cache.
                     for (bk, block) in plain.chunks(4096).enumerate() {
                         idxs.clear();
@@ -468,10 +543,10 @@ fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, us
                                 empty += 1;
                             }
                         }
-                        batch_inv(&mut invs);
+                        batch_inv_mont(&mut invs, &mut scratch);
                         for (&i, &ci) in idxs.iter().zip(&invs) {
                             let i = i as usize;
-                            let p = mul(weighted[i], ci);
+                            let p = mont(weighted[i], ci);
                             let bucket = (lo + i) as u64;
                             if layout.hash_checked(p, r, mask) == Some(bucket) {
                                 found.push((p, plain[i], bucket as u32));
@@ -490,51 +565,6 @@ fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, us
         found.extend(part);
     }
     (found, empty)
-}
-
-/// Removes `terms` from one table and returns the buckets it touched that are still nonzero.
-/// Each thread owns a contiguous range of buckets.
-fn remove_terms(
-    table: &mut Table,
-    terms: &[(u64, u64)],
-    layout: &Layout,
-    threads: usize,
-) -> Vec<u32> {
-    let n = table.plain.len();
-    let threads = if terms.len() < 4096 {
-        1
-    } else {
-        threads.max(1)
-    };
-    let chunk = n.div_ceil(threads);
-    let (r, mask) = (&table.r, table.mask);
-    let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = table
-            .plain
-            .chunks_mut(chunk)
-            .zip(table.weighted.chunks_mut(chunk))
-            .enumerate()
-            .map(|(k, (plain, weighted))| {
-                scope.spawn(move || {
-                    let lo = k * chunk;
-                    let mut touched = Vec::new();
-                    for &(p, c) in terms {
-                        let idx = (layout.hash(p, r, mask) as usize).wrapping_sub(lo);
-                        if idx < plain.len() {
-                            plain[idx] = sub(plain[idx], c);
-                            weighted[idx] = sub(weighted[idx], mul(c, p));
-                            if plain[idx] != 0 {
-                                touched.push((lo + idx) as u32);
-                            }
-                        }
-                    }
-                    touched
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    parts.concat()
 }
 
 /// Looks at the given buckets of a table and returns the terms sitting alone in one of them.
@@ -557,16 +587,17 @@ fn inspect_buckets(
                 scope.spawn(move || {
                     let mut found = Vec::new();
                     let mut invs: Vec<u64> = Vec::with_capacity(4096);
+                    let mut scratch: Vec<u64> = Vec::with_capacity(4096);
                     for block in part.chunks(4096) {
                         invs.clear();
                         invs.extend(block.iter().map(|&i| table.plain[i as usize].max(1)));
-                        batch_inv(&mut invs);
+                        batch_inv_mont(&mut invs, &mut scratch);
                         for (&i, &ci) in block.iter().zip(&invs) {
                             let c = table.plain[i as usize];
                             if c == 0 {
                                 continue;
                             }
-                            let p = mul(table.weighted[i as usize], ci);
+                            let p = mont(table.weighted[i as usize], ci);
                             if layout.hash_checked(p, &table.r, table.mask) == Some(i as u64) {
                                 found.push((p, c));
                             }
@@ -644,20 +675,23 @@ pub fn mul_sparse(
     // independent, so a bucket holding several terms does not pass for a single term (with
     // structured coefficients, e.g. two equal ones, the quotient would be the average exponent).
     let t0 = Instant::now();
-    let scale: Vec<Vec<u64>> = layout
-        .bounds
-        .iter()
-        .map(|&bound| {
-            let rho = 1 + rng.next() % (Q - 1);
-            let mut t = Vec::with_capacity(bound as usize + 1);
-            let mut acc = 1u64;
-            for _ in 0..=bound {
-                t.push(acc);
-                acc = mul(acc, rho);
-            }
-            t
-        })
-        .collect();
+    let rhos: Vec<u64> = (0..nvars).map(|_| 1 + rng.next() % (Q - 1)).collect();
+    // Powers in Montgomery form: one Montgomery product per use.
+    let power_tables = |xs: &[u64]| -> Vec<Vec<u64>> {
+        xs.iter()
+            .zip(&layout.bounds)
+            .map(|(&x, &bound)| {
+                let mut t = Vec::with_capacity(bound as usize + 1);
+                let mut acc = to_mont(1);
+                for _ in 0..=bound {
+                    t.push(acc);
+                    acc = mul(acc, x);
+                }
+                t
+            })
+            .collect()
+    };
+    let scale = power_tables(&rhos);
     let scaled = |poly: &SparsePoly| -> Vec<u64> {
         poly.exps
             .chunks_exact(nvars)
@@ -666,7 +700,7 @@ pub fn mul_sparse(
                 let mut c = c;
                 for (j, &ej) in e.iter().enumerate() {
                     if ej != 0 {
-                        c = mul(c, scale[j][ej as usize]);
+                        c = mont(c, scale[j][ej as usize]);
                     }
                 }
                 c
@@ -715,7 +749,7 @@ pub fn mul_sparse(
         probing = false;
 
         let t0 = Instant::now();
-        subtract_known(&mut table, &known, layout, threads);
+        remove_terms(&mut table, &known, layout, threads, false);
         stats.t_subtract += t0.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
@@ -750,7 +784,7 @@ pub fn mul_sparse(
             known.extend_from_slice(&wave);
             let mut next: Vec<(u64, u64)> = Vec::new();
             for t in tables.iter_mut() {
-                let touched = remove_terms(t, &wave, layout, threads);
+                let touched = remove_terms(t, &wave, layout, threads, true);
                 next.extend(inspect_buckets(t, &touched, layout, threads));
             }
             // The same term can show up in several tables (or twice in one list).
@@ -779,11 +813,15 @@ pub fn mul_sparse(
             break;
         }
 
-        // Size of the next table, from the estimated number of unresolved terms: the occupancy
-        // of the fresh table estimates how many terms it held, and every bucket that is still
-        // nonzero holds at least two.
+        // Size of the next table, from the estimated number of unresolved terms. Every bucket
+        // that is still nonzero holds at least two of them; the occupancy of the fresh table gives
+        // a second estimate (as if the hash were random), which tends to be too high, so it is
+        // capped: a table that is somewhat too small only costs a small extra round, while one
+        // that is too large doubles the work.
         let held = n as f64 * (n as f64 / empty as f64).ln();
-        let remaining = (held - recovered as f64).max(2.0 * unresolved as f64);
+        let remaining = (held - recovered as f64)
+            .min(opts.multiplicity_cap * unresolved as f64)
+            .max(2.0 * unresolved as f64);
         let want = (opts.alpha * remaining).ceil().max(256.0) as usize;
         log_n = (usize::BITS - (want - 1).leading_zeros()).clamp(8, 40);
         if !keep {
@@ -800,14 +838,9 @@ pub fn mul_sparse(
     // Sort, merge and undo the scaling. A wrongly accepted term is cancelled later (the residual
     // is always exact), so equal exponents are merged and zeros dropped.
     let t0 = Instant::now();
-    let inv_scale: Vec<Vec<u64>> = scale
-        .iter()
-        .map(|t| {
-            let mut u = t.clone();
-            batch_inv(&mut u);
-            u
-        })
-        .collect();
+    let mut inv_rhos = rhos.clone();
+    batch_inv(&mut inv_rhos);
+    let inv_scale = power_tables(&inv_rhos);
     let inv_scale = &inv_scale;
     let sorted = parallel_sort(known, threads);
     let pieces: Vec<(Vec<u32>, Vec<u64>)> = std::thread::scope(|scope| {
@@ -832,7 +865,7 @@ pub fn mul_sparse(
                         layout.for_each_field(p, |j, ej| {
                             exps.push(ej as u32);
                             if ej != 0 {
-                                c = mul(c, inv_scale[j][ej as usize]);
+                                c = mont(c, inv_scale[j][ej as usize]);
                             }
                         });
                         coeffs.push(c);
