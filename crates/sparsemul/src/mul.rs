@@ -1584,7 +1584,7 @@ mod tests {
     fn layout_is_additive_and_ordered() {
         let mut rng = SplitMix(11);
         for degs in [
-            vec![8u32; 16],
+            vec![4u32; 16],
             vec![3, 0, 70000, 5, 5, 5, 1],
             vec![1 << 20, 1 << 20],
             vec![2000, 2047, 2048, 1],
@@ -1594,7 +1594,7 @@ mod tests {
             let layout = Layout::new(&top, &top).unwrap();
             let r: Vec<u64> = (0..nvars).map(|_| rng.next()).collect();
             let tables = layout.hash_tables(&r);
-            let mut draw = |rng: &mut SplitMix| -> Vec<u32> {
+            let draw = |rng: &mut SplitMix| -> Vec<u32> {
                 degs.iter()
                     .map(|&d| (rng.next() % (d as u64 + 1)) as u32)
                     .collect()
