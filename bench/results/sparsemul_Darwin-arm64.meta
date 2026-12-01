@@ -1,0 +1,6 @@
+# 2026-12-01T04:16:46Z Darwin 27.2.0 arm64
+# rustc 1.100.1 (20ddd0171 2026-11-25)
+# flint 3.6.0 (pkg-config), cc: Apple clang version 21.0.0 (clang-2100.4.1.1)
+# cargo profile: release (opt-level 3, lto fat, codegen-units 1); baseline: cc -O2
+# repetitions: 3, threads: 1 6
+# Apple M1 Pro
