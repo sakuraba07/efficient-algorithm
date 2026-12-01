@@ -232,31 +232,6 @@ impl Layout {
     }
 }
 
-/// Runs `jobs` on up to `threads` threads.
-fn run_parallel<'a>(threads: usize, jobs: Vec<Box<dyn FnOnce() + Send + 'a>>) {
-    if threads <= 1 || jobs.len() <= 1 {
-        for job in jobs {
-            job();
-        }
-        return;
-    }
-    let mut queues: Vec<Vec<Box<dyn FnOnce() + Send + 'a>>> =
-        (0..threads.min(jobs.len())).map(|_| Vec::new()).collect();
-    let nq = queues.len();
-    for (i, job) in jobs.into_iter().enumerate() {
-        queues[i % nq].push(job);
-    }
-    std::thread::scope(|scope| {
-        for queue in queues {
-            scope.spawn(move || {
-                for job in queue {
-                    job();
-                }
-            });
-        }
-    });
-}
-
 /// Moduli of the extra coefficient images (see [`Term`]).
 const EXTRA_Q: [u64; 2] = [P2::Q, P3::Q];
 
@@ -375,17 +350,8 @@ fn plain_product<P: Prime>(
     let hf: Vec<(u32, u64)> = idx_f.iter().copied().zip(cf.iter().copied()).collect();
     let hg: Vec<(u32, u64)> = idx_g.iter().copied().zip(cg.iter().copied()).collect();
     let (mut a, mut b) = (vec![0u64; n], vec![0u64; n]);
-    let per = threads.div_ceil(2).max(1);
-    {
-        let (a, b, hf, hg) = (&mut a, &mut b, &hf, &hg);
-        run_parallel(
-            threads,
-            vec![
-                Box::new(move || tb.forward_sparse(a, hf, per)),
-                Box::new(move || tb.forward_sparse(b, hg, per)),
-            ],
-        );
-    }
+    tb.forward_sparse(&mut a, &hf, threads);
+    tb.forward_sparse(&mut b, &hg, threads);
     pointwise::<P>(&mut a, None, &b, &[], threads);
     drop(b);
     tb.inverse_par(&mut a, P::MONT_R, threads);
@@ -445,17 +411,8 @@ fn product_table<const E: usize>(
     let plain = if probe {
         // The output size is still unknown: decide on the plain product alone.
         let t0 = Instant::now();
-        let per = threads.div_ceil(2).max(1);
-        {
-            let (a, b, hf, hg) = (&mut a, &mut b, &hf, &hg);
-            run_parallel(
-                threads,
-                vec![
-                    Box::new(move || tb.forward_sparse(a, hf, per)),
-                    Box::new(move || tb.forward_sparse(b, hg, per)),
-                ],
-            );
-        }
+        tb.forward_sparse(&mut a, &hf, threads);
+        tb.forward_sparse(&mut b, &hg, threads);
         stats.t_forward += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         let mut c = a.clone();
@@ -467,16 +424,8 @@ fn product_table<const E: usize>(
             return Err(empty);
         }
         let t0 = Instant::now();
-        {
-            let (a1, b1, hf1, hg1) = (&mut a1, &mut b1, &hf1, &hg1);
-            run_parallel(
-                threads,
-                vec![
-                    Box::new(move || tb.forward_sparse(a1, hf1, per)),
-                    Box::new(move || tb.forward_sparse(b1, hg1, per)),
-                ],
-            );
-        }
+        tb.forward_sparse(&mut a1, &hf1, threads);
+        tb.forward_sparse(&mut b1, &hg1, threads);
         stats.t_forward += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         pointwise::<P1>(&mut a, Some(&mut a1), &b, &b1, threads);
@@ -488,21 +437,12 @@ fn product_table<const E: usize>(
         c
     } else {
         let t0 = Instant::now();
-        {
-            // Four transforms: spread the threads over them.
-            let per = threads.div_ceil(4).max(1);
-            let (a, a1, b, b1) = (&mut a, &mut a1, &mut b, &mut b1);
-            let (hf, hf1, hg, hg1) = (&hf, &hf1, &hg, &hg1);
-            run_parallel(
-                threads,
-                vec![
-                    Box::new(move || tb.forward_sparse(a, hf, per)),
-                    Box::new(move || tb.forward_sparse(a1, hf1, per)),
-                    Box::new(move || tb.forward_sparse(b, hg, per)),
-                    Box::new(move || tb.forward_sparse(b1, hg1, per)),
-                ],
-            );
-        }
+        // One transform after another, each on all threads: the load stays even for every
+        // thread count.
+        tb.forward_sparse(&mut a, &hf, threads);
+        tb.forward_sparse(&mut a1, &hf1, threads);
+        tb.forward_sparse(&mut b, &hg, threads);
+        tb.forward_sparse(&mut b1, &hg1, threads);
         stats.t_forward += t0.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
@@ -512,17 +452,8 @@ fn product_table<const E: usize>(
         stats.t_pointwise += t0.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
-        {
-            let per = threads.div_ceil(2).max(1);
-            let (a, a1) = (&mut a, &mut a1);
-            run_parallel(
-                threads,
-                vec![
-                    Box::new(move || tb.inverse_par(a, MONT_R, per)),
-                    Box::new(move || tb.inverse_par(a1, MONT_R, per)),
-                ],
-            );
-        }
+        tb.inverse_par(&mut a, MONT_R, threads);
+        tb.inverse_par(&mut a1, MONT_R, threads);
         stats.t_inverse += t0.elapsed().as_secs_f64();
         a
     };
@@ -622,8 +553,11 @@ fn remove_terms<const E: usize>(
                     scope.spawn(move || {
                         let lo = t * span;
                         let mut touched = Vec::new();
+                        // Buckets of the current partition that were touched (one bit each).
+                        let mut seen = vec![0u64; if collect { 1 << (shift - 6) } else { 0 }];
                         let first = t * parts_per_thread;
                         for k in first..(first + parts_per_thread).min(parts) {
+                            let part_lo = k << shift;
                             for local in buffers {
                                 for &(i, c, cp, x) in &local[k] {
                                     let j = i as usize - lo;
@@ -632,15 +566,24 @@ fn remove_terms<const E: usize>(
                                     for e in 0..E {
                                         extra[e][j] = sub_mod(extra[e][j], x[e], EXTRA_Q[e]);
                                     }
-                                    if collect && plain[j] != 0 {
-                                        touched.push(i);
+                                    if collect {
+                                        let b = i as usize - part_lo;
+                                        seen[b >> 6] |= 1 << (b & 63);
+                                    }
+                                }
+                            }
+                            // Each touched bucket once, in increasing order.
+                            for (w, word) in seen.iter_mut().enumerate() {
+                                let mut bits = std::mem::take(word);
+                                while bits != 0 {
+                                    let i = part_lo + (w << 6) + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    if plain[i - lo] != 0 {
+                                        touched.push(i as u32);
                                     }
                                 }
                             }
                         }
-                        // Threads own disjoint bucket ranges, so this removes all duplicates.
-                        touched.sort_unstable();
-                        touched.dedup();
                         touched
                     })
                 })
@@ -746,27 +689,41 @@ fn inspect_buckets<const E: usize>(
                     let mut found = Vec::new();
                     let mut invs: Vec<u64> = Vec::with_capacity(4096);
                     let mut scratch: Vec<u64> = Vec::with_capacity(4096);
+                    // Candidates of a block: (bucket, exponent, coefficient, weighted sum).
+                    let mut cand: Vec<(u32, u64, u64, u64)> = Vec::with_capacity(4096);
+                    let mut slots: Vec<u32> = Vec::with_capacity(4096);
+                    let mut dup: Vec<bool> = Vec::with_capacity(4096);
                     for block in part.chunks(4096) {
                         invs.clear();
                         invs.extend(block.iter().map(|&i| table.plain[i as usize].max(1)));
                         batch_inv_mont(&mut invs, &mut scratch);
+                        cand.clear();
                         for (&i, &ci) in block.iter().zip(&invs) {
-                            let i = i as usize;
-                            let c = table.plain[i];
+                            let c = table.plain[i as usize];
                             if c == 0 {
                                 continue;
                             }
-                            let cp = table.weighted[i];
+                            let cp = table.weighted[i as usize];
                             let p = mont(cp, ci);
-                            if layout.hash_checked(p, &table.r, table.mask) != Some(i as u64) {
-                                continue;
+                            if layout.hash_checked(p, &table.r, table.mask) == Some(i as u64) {
+                                cand.push((i, p, c, cp));
                             }
-                            let duplicate = earlier.iter().any(|t| {
-                                let k = layout.hash(p, &t.r, t.mask) as usize;
-                                t.plain[k] == c && t.weighted[k] == cp
-                            });
-                            if !duplicate {
-                                let x = std::array::from_fn(|e| table.extra[e][i]);
+                        }
+                        // The lookups in the earlier tables are cache misses: keep that loop
+                        // small, so that many of them are in flight at once.
+                        dup.clear();
+                        dup.resize(cand.len(), false);
+                        for t in earlier {
+                            slots.clear();
+                            slots
+                                .extend(cand.iter().map(|c| layout.hash(c.1, &t.r, t.mask) as u32));
+                            for ((d, &k), c) in dup.iter_mut().zip(&slots).zip(&cand) {
+                                *d |= t.plain[k as usize] == c.2 && t.weighted[k as usize] == c.3;
+                            }
+                        }
+                        for (&(i, p, c, _), &d) in cand.iter().zip(&dup) {
+                            if !d {
+                                let x = std::array::from_fn(|e| table.extra[e][i as usize]);
                                 found.push(Term { p, c, x });
                             }
                         }

@@ -7,11 +7,16 @@
 use crate::field::{P1, Prime};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Blocks up to this length are transformed layer by layer.
 const BASE_LEN: usize = 1 << 12;
 /// Blocks up to this length are not split across threads.
 const PAR_MIN_LEN: usize = 1 << 15;
+/// Above `BASE_LEN`, this many levels are done in one pass over a block.
+const TOP_LEVELS: u32 = 4;
+/// Words touched at a time by such a pass (all segments together); sized for the L1 cache.
+const COLS_WORDS: usize = 1 << 13;
 
 /// Twiddle tables valid for every transform length up to `2^log_max`.
 pub struct Tables<P: Prime = P1> {
@@ -78,7 +83,7 @@ impl<P: Prime> Tables<P> {
     /// Forward transform using up to `threads` threads.
     pub fn forward_par(&self, a: &mut [u64], threads: usize) {
         assert!(a.len().is_power_of_two() && a.len() <= 1 << self.log_max);
-        self.fwd_par(a, 1, threads);
+        self.fwd_par_from(a, 0, threads);
     }
 
     /// Forward transform of a sparse input given as `(position, value)` pairs (positions may
@@ -112,69 +117,152 @@ impl<P: Prime> Tables<P> {
             powers[k] = P::mont(powers[k - 1], w);
         }
         let powers = &powers;
-        let per_thread = blocks.div_ceil(threads.max(1));
-        std::thread::scope(|scope| {
-            for (t, part) in dst.chunks_mut(per_thread * block_len).enumerate() {
-                scope.spawn(move || {
-                    for (off, block) in part.chunks_mut(block_len).enumerate() {
-                        let i = t * per_thread + off;
-                        let e = ((i as u64).reverse_bits() >> (64 - d)) as usize;
-                        for &(pos, val) in terms {
-                            let q = (pos as usize) >> log_block;
-                            let rho = (pos as usize) & (block_len - 1);
-                            let v = P::mont(val, powers[(e * q) & (blocks - 1)]);
-                            block[rho] = P::add(block[rho], v);
-                        }
-                        self.fwd_rec(block, blocks + i);
-                    }
-                });
+        let base = Shared(dst.as_mut_ptr());
+        // With enough blocks per thread, each block is filled and transformed in one go.
+        let direct = threads <= 1 || blocks >= 4 * threads || block_len <= PAR_MIN_LEN;
+        par_tasks(threads, blocks, |i| {
+            // SAFETY: task `i` is the only one touching block `i`, and `dst` is borrowed mutably
+            // for the whole call.
+            let block = unsafe { base.slice(i * block_len, block_len) };
+            let e = ((i as u64).reverse_bits() >> (64 - d)) as usize;
+            for &(pos, val) in terms {
+                let q = (pos as usize) >> log_block;
+                let rho = (pos as usize) & (block_len - 1);
+                let v = P::mont(val, powers[(e * q) & (blocks - 1)]);
+                block[rho] = P::add(block[rho], v);
+            }
+            if direct {
+                self.fwd_rec(block, blocks + i);
             }
         });
+        if !direct {
+            self.fwd_par_from(dst, d, threads);
+        }
     }
 
-    fn fwd_par(&self, a: &mut [u64], node: usize, threads: usize) {
-        let n = a.len();
-        if threads <= 1 || n <= PAR_MIN_LEN {
-            return self.fwd_rec(a, node);
+    /// Transforms every block of depth `d` (block `i` is node `2^d + i`) with up to `threads`
+    /// threads. Blocks are handed out dynamically; if there are too few of them for an even
+    /// load, a few more levels are first done in a single pass, in parallel over columns.
+    fn fwd_par_from(&self, a: &mut [u64], d: u32, threads: usize) {
+        let blocks = 1usize << d;
+        let block_len = a.len() >> d;
+        if threads <= 1 {
+            for (i, block) in a.chunks_exact_mut(block_len).enumerate() {
+                self.fwd_rec(block, blocks + i);
+            }
+            return;
         }
-        block_par(a, self.fwd[node], threads, fwd_pairs::<P>);
-        let (lo, hi) = a.split_at_mut(n / 2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| self.fwd_par(lo, 2 * node, threads / 2));
-            self.fwd_par(hi, 2 * node + 1, threads - threads / 2);
+        let base = Shared(a.as_mut_ptr());
+        let k = split_levels(blocks, block_len, threads);
+        let (sub, sub_len) = (blocks << k, block_len >> k);
+        if k > 0 {
+            let ranges = column_ranges(sub_len, threads);
+            let ranges = &ranges;
+            par_tasks(threads, blocks * ranges.len(), |task| {
+                let (i, (c0, c1)) = (task / ranges.len(), ranges[task % ranges.len()]);
+                // SAFETY: the tasks own disjoint column ranges of disjoint blocks.
+                let mut segs: Vec<&mut [u64]> = (0..1usize << k)
+                    .map(|s| unsafe { base.slice(i * block_len + s * sub_len + c0, c1 - c0) })
+                    .collect();
+                self.fwd_cols(&mut segs, blocks + i, k);
+            });
+        }
+        par_tasks(threads, sub, |i| {
+            // SAFETY: task `i` is the only one touching block `i`.
+            let block = unsafe { base.slice(i * sub_len, sub_len) };
+            self.fwd_rec(block, sub + i);
         });
     }
 
     /// Inverse transform using up to `threads` threads (see [`Tables::inverse`]).
     pub fn inverse_par(&self, a: &mut [u64], extra: u64, threads: usize) {
-        assert!(a.len().is_power_of_two() && a.len() <= 1 << self.log_max);
-        self.inv_par(a, 1, threads);
-        let scale = P::mul(P::inv(a.len() as u64 % P::Q), extra);
-        let scale_shoup = P::shoup(scale);
-        let chunk = a.len().div_ceil(threads.max(1));
-        std::thread::scope(|scope| {
-            for part in a.chunks_mut(chunk) {
-                scope.spawn(move || {
-                    for x in part.iter_mut() {
-                        let v = P::mul_shoup(*x, scale, scale_shoup);
-                        *x = if v >= P::Q { v - P::Q } else { v };
-                    }
-                });
+        let n = a.len();
+        assert!(n.is_power_of_two() && n <= 1 << self.log_max);
+        let scale = P::mul(P::inv(n as u64 % P::Q), extra);
+        let k = split_levels(1, n, threads).max(if n > BASE_LEN { TOP_LEVELS } else { 0 });
+        let k = k.min(n.trailing_zeros());
+        if k == 0 {
+            self.inv_rec(a, 1);
+            let scale_shoup = P::shoup(scale);
+            for x in a.iter_mut() {
+                let v = P::mul_shoup(*x, scale, scale_shoup);
+                *x = if v >= P::Q { v - P::Q } else { v };
             }
+            return;
+        }
+        let (sub, sub_len) = (1usize << k, n >> k);
+        let base = Shared(a.as_mut_ptr());
+        par_tasks(threads, sub, |i| {
+            // SAFETY: task `i` is the only one touching block `i`.
+            let block = unsafe { base.slice(i * sub_len, sub_len) };
+            self.inv_rec(block, sub + i);
+        });
+        // The top levels and the scaling in a single pass, in parallel over columns.
+        let ranges = column_ranges(sub_len, threads);
+        let ranges = &ranges;
+        par_tasks(threads, ranges.len(), |task| {
+            let (c0, c1) = ranges[task];
+            // SAFETY: the tasks own disjoint column ranges.
+            let mut segs: Vec<&mut [u64]> = (0..sub)
+                .map(|s| unsafe { base.slice(s * sub_len + c0, c1 - c0) })
+                .collect();
+            self.inv_cols(&mut segs, 1, k, Some(scale));
         });
     }
 
-    fn inv_par(&self, a: &mut [u64], node: usize, threads: usize) {
-        let n = a.len();
-        if threads <= 1 || n <= PAR_MIN_LEN {
-            return self.inv_rec(a, node);
+    /// Levels `0..k` below `node` on `2^k` segments of equal length (the same column range of
+    /// each child block at depth `k`), a cache-sized group of columns at a time.
+    fn fwd_cols(&self, segs: &mut [&mut [u64]], node: usize, k: u32) {
+        let cols = segs[0].len();
+        let step = (COLS_WORDS >> k).max(8);
+        let mut c = 0;
+        while c < cols {
+            let e = (c + step).min(cols);
+            for j in 0..k {
+                let s = 1usize << (k - j);
+                for (i, group) in segs.chunks_exact_mut(s).enumerate() {
+                    let tw = self.fwd[(node << j) + i];
+                    let (lo, hi) = group.split_at_mut(s / 2);
+                    for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                        fwd_pairs::<P>(&mut l[c..e], &mut h[c..e], tw);
+                    }
+                }
+            }
+            c = e;
         }
-        let (lo, hi) = a.split_at_mut(n / 2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| self.inv_par(lo, 2 * node, threads / 2));
-            self.inv_par(hi, 2 * node + 1, threads - threads / 2);
-        });
-        block_par(a, self.inv[node], threads, inv_pairs::<P>);
+    }
+
+    /// Inverse of [`Tables::fwd_cols`]. With `scale`, the last level also multiplies every value
+    /// by it and reduces fully.
+    fn inv_cols(&self, segs: &mut [&mut [u64]], node: usize, k: u32, scale: Option<u64>) {
+        let cols = segs[0].len();
+        let step = (COLS_WORDS >> k).max(8);
+        let mut c = 0;
+        while c < cols {
+            let e = (c + step).min(cols);
+            for j in (0..k).rev() {
+                let s = 1usize << (k - j);
+                for (i, group) in segs.chunks_exact_mut(s).enumerate() {
+                    let tw = self.inv[(node << j) + i];
+                    let (lo, hi) = group.split_at_mut(s / 2);
+                    for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                        match scale {
+                            Some(sc) if j == 0 => {
+                                let wsc = P::mul(tw.0, sc);
+                                inv_pairs_scaled::<P>(
+                                    &mut l[c..e],
+                                    &mut h[c..e],
+                                    (sc, P::shoup(sc)),
+                                    (wsc, P::shoup(wsc)),
+                                );
+                            }
+                            _ => inv_pairs::<P>(&mut l[c..e], &mut h[c..e], tw),
+                        }
+                    }
+                }
+            }
+            c = e;
+        }
     }
 
     fn fwd_rec(&self, a: &mut [u64], node: usize) {
@@ -191,10 +279,15 @@ impl<P: Prime> Tables<P> {
             }
             return;
         }
-        fwd_block::<P>(a, self.fwd[node]);
-        let (lo, hi) = a.split_at_mut(n / 2);
-        self.fwd_rec(lo, 2 * node);
-        self.fwd_rec(hi, 2 * node + 1);
+        let k = TOP_LEVELS.min((n / BASE_LEN).trailing_zeros());
+        let sub_len = n >> k;
+        {
+            let mut segs: Vec<&mut [u64]> = a.chunks_exact_mut(sub_len).collect();
+            self.fwd_cols(&mut segs, node, k);
+        }
+        for (i, block) in a.chunks_exact_mut(sub_len).enumerate() {
+            self.fwd_rec(block, (node << k) + i);
+        }
     }
 
     /// Inverse transform in place, including the division by the length. Input below `2Q` in the
@@ -219,11 +312,78 @@ impl<P: Prime> Tables<P> {
             }
             return;
         }
-        let (lo, hi) = a.split_at_mut(n / 2);
-        self.inv_rec(lo, 2 * node);
-        self.inv_rec(hi, 2 * node + 1);
-        inv_block::<P>(a, self.inv[node]);
+        let k = TOP_LEVELS.min((n / BASE_LEN).trailing_zeros());
+        let sub_len = n >> k;
+        for (i, block) in a.chunks_exact_mut(sub_len).enumerate() {
+            self.inv_rec(block, (node << k) + i);
+        }
+        let mut segs: Vec<&mut [u64]> = a.chunks_exact_mut(sub_len).collect();
+        self.inv_cols(&mut segs, node, k, None);
     }
+}
+
+/// A raw pointer into an array whose disjoint parts are handed to different threads.
+#[derive(Clone, Copy)]
+struct Shared(*mut u64);
+// SAFETY: the users below give every task its own part of the array.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    /// # Safety
+    /// The range must lie inside the array, the array must be mutably borrowed by the caller for
+    /// `'a`, and no other live reference may overlap the range.
+    unsafe fn slice<'a>(self, start: usize, len: usize) -> &'a mut [u64] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
+    }
+}
+
+/// Runs `task(0), ..., task(count - 1)` on up to `threads` threads, handing tasks out dynamically.
+fn par_tasks(threads: usize, count: usize, task: impl Fn(usize) + Sync) {
+    let threads = threads.min(count);
+    if threads <= 1 {
+        for i in 0..count {
+            task(i);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                break;
+            }
+            task(i);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(work);
+        }
+        work();
+    });
+}
+
+/// Number of further levels to split `blocks` blocks of length `block_len` so that `threads`
+/// threads get an even load (at least four blocks per thread), keeping blocks of a useful size.
+fn split_levels(blocks: usize, block_len: usize, threads: usize) -> u32 {
+    let mut k = 0;
+    if threads > 1 {
+        while (blocks << k) < 4 * threads && (block_len >> k) > PAR_MIN_LEN {
+            k += 1;
+        }
+    }
+    k
+}
+
+/// Splits `0..cols` into about `4 * threads` ranges.
+fn column_ranges(cols: usize, threads: usize) -> Vec<(usize, usize)> {
+    let step = cols.div_ceil(4 * threads.max(1)).max(64);
+    (0..cols)
+        .step_by(step)
+        .map(|c| (c, (c + step).min(cols)))
+        .collect()
 }
 
 /// Fills one level of the twiddle tables: entry `i` is `w^{bitrev_d(i)}` (forward) and its
@@ -336,20 +496,18 @@ fn inv_pairs<P: Prime>(lo: &mut [u64], hi: &mut [u64], (w, ws): (u64, u64)) {
     }
 }
 
-/// Applies `op` to the two halves of a block, split over `threads` threads.
-fn block_par(
-    block: &mut [u64],
-    tw: (u64, u64),
-    threads: usize,
-    op: fn(&mut [u64], &mut [u64], (u64, u64)),
-) {
-    let (lo, hi) = block.split_at_mut(block.len() / 2);
-    let chunk = lo.len().div_ceil(threads.max(1));
-    std::thread::scope(|scope| {
-        for (l, h) in lo.chunks_mut(chunk).zip(hi.chunks_mut(chunk)) {
-            scope.spawn(move || op(l, h, tw));
-        }
-    });
+/// [`inv_pairs`] followed by a multiplication by a constant and a full reduction; `sc` is the
+/// constant and `wsc` its product with the twiddle factor (both with their Shoup constants).
+#[inline(always)]
+fn inv_pairs_scaled<P: Prime>(lo: &mut [u64], hi: &mut [u64], sc: (u64, u64), wsc: (u64, u64)) {
+    for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+        let u = *x;
+        let v = *y;
+        let s = P::mul_shoup(u + v, sc.0, sc.1);
+        let d = P::mul_shoup(u + (2 * P::Q) - v, wsc.0, wsc.1);
+        *x = if s >= P::Q { s - P::Q } else { s };
+        *y = if d >= P::Q { d - P::Q } else { d };
+    }
 }
 
 /// Reduces lazily reduced values (below `4Q`) to below `2Q`.
@@ -384,7 +542,7 @@ mod tests {
 
     #[test]
     fn convolution_matches_naive() {
-        for log_n in [1u32, 2, 5, 10, 13, 17] {
+        for log_n in [1u32, 2, 5, 10, 13, 17, 19] {
             let n = 1usize << log_n;
             let tables: Tables = Tables::new(log_n.max(3), 2);
             let mut s = 42u64 + log_n as u64;
@@ -403,15 +561,19 @@ mod tests {
             };
             // Sparse forward transform against the dense one.
             if log_n >= 13 {
-                let terms: Vec<(u32, u64)> =
-                    (0..40).map(|k| ((rnd() % n as u64) as u32, a[k])).collect();
+                // Few terms: many small blocks. Many terms: a few large blocks, which are split
+                // further across the threads.
+                let count = if log_n >= 19 { n / 32 } else { 40 };
+                let terms: Vec<(u32, u64)> = (0..count)
+                    .map(|k| ((rnd() % n as u64) as u32, a[k]))
+                    .collect();
                 let mut dense = vec![0u64; n];
                 for &(pos, val) in &terms {
                     dense[pos as usize] = crate::field::add(dense[pos as usize], val);
                 }
                 tables.forward(&mut dense);
                 let mut sparse = vec![0u64; n];
-                tables.forward_sparse(&mut sparse, &terms, 2);
+                tables.forward_sparse(&mut sparse, &terms, 2 + (log_n as usize % 2));
                 let same = dense.iter().zip(&sparse).all(|(x, y)| x % Q == y % Q);
                 assert!(same, "sparse forward, n = {n}");
             }
