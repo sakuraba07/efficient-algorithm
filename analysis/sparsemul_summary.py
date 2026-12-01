@@ -12,12 +12,18 @@ import sys
 NTT_PRIME = "4611615649683210241"
 
 
+def speedup(flint, x):
+    return f"{flint / x:.2f}" if flint and x else ""
+
+
 def main(path):
     best = collections.OrderedDict()
     checks = collections.defaultdict(set)
     reps = collections.Counter()
     spread = collections.defaultdict(list)
-    for row in csv.DictReader(open(path)):
+    with open(path) as handle:
+        rows = list(csv.DictReader(handle))
+    for row in rows:
         modulus = row.get("modulus") or NTT_PRIME
         key = (modulus, row["family"], row["nvars"], row["k"], row["len_f"], row["len_g"],
                row["len_h"], row["threads"])
@@ -43,11 +49,8 @@ def main(path):
         auto = v.get("auto")
         mod = "ntt" if modulus == NTT_PRIME else modulus
 
-        def ratio_to(x):
-            return f"{flint / x:.2f}" if flint and x else ""
-
         print(f"{mod},{family},{nvars},{k},{threads},{lf},{lh},{ratio:.1f},"
-              f"{flint or ''},{ours or ''},{auto or ''},{ratio_to(ours)},{ratio_to(auto)}")
+              f"{flint or ''},{ours or ''},{auto or ''},{speedup(flint, ours)},{speedup(flint, auto)}")
 
 
 if __name__ == "__main__":
