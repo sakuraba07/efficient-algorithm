@@ -24,7 +24,7 @@ bench/                   計測スクリプトと結果（正式な数値は mac
 | 題材 | 結論 | ノート |
 |---|---|---|
 | 01. ⟨9,10,11⟩ を 640 回の乗算で | 実用にならない（加算を 1/6 にしても Strassen–Winograd に負ける） | `research/01-fmm-9x10x11.md` |
-| 02. SparseStack の定数 | **実用域に到達**：問題ごとの証明つきパラメータで、悪条件の最小二乗法を `dgels` より速く、擬似乱数を含めた保証つきで解く | `research/02-sparsestack-certificates.md` |
+| 02. SparseStack の定数 | **実用域に到達**：問題ごとの証明つきパラメータで、悪条件の最小二乗法を `dgels` より 2.6〜2.9 倍速く、擬似乱数を含めた保証つきで解く（M1 Pro） | `research/02-sparsestack-certificates.md` |
 | 03. 再乱択化 Walsh SRHT | 実用にならない（不等式そのものの定数が大きい） | `research/03-srht-certificates.md` |
 | 04. 出力サイズに依存する疎多項式乗算 | **実用域に到達**：衝突の多い多変数の積で、FLINT の疎多項式乗算より 1 スレッドで 2〜23 倍、6 スレッドで 1.4〜13 倍速い（M1 Pro。衝突の少ない積では FLINT のほうが速い） | `research/04-sparse-polynomial-multiplication.md` |
 | 05. 題材の選別（2026-12） | AI が証明した漸近的な成果、ソートの壁を破る最短経路、モジュラ合成は見送り | `research/05-screening-2026-12.md` |
