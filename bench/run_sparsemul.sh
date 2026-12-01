@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
-# Benchmark for crates/sparsemul against FLINT's nmod_mpoly_mul. Run inside `nix develop`.
+# Benchmark for crates/sparsemul against FLINT's nmod_mpoly_mul.
 # Numbers of record come from macOS native; on the NixOS VM the output is tagged "vm" (reference).
-# Usage: bench/run_sparsemul.sh            (env: REPS=3, THREADS="1 <perf cores>", TAG=...)
+#
+# Requirements: cargo (Rust 1.85 or later) and, for the baseline, a C compiler plus FLINT 3
+# found through pkg-config or Homebrew. Either run inside `nix develop`, or on macOS without Nix:
+#   brew install flint pkg-config
+# Without FLINT only sparsemul is measured (a warning is printed).
+#
+# Usage: bench/run_sparsemul.sh
+#   env: REPS=3, THREADS="1 <perf cores>", TAG=..., ONLY="pow 8 8" (a single instance)
 # Needs about 4 GB of free memory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,12 +24,41 @@ THREADS=${THREADS:-"1 $CORES"}
 OUT=bench/results/sparsemul_${TAG}
 mkdir -p bench/results target
 cargo build --release -p sparsemul
-# shellcheck disable=SC2046
-cc -O2 -o target/flint_mpoly_mul bench/baselines/flint_mpoly_mul.c $(pkg-config --cflags --libs flint)
+
+# Locate FLINT: pkg-config first, then Homebrew prefixes.
+FLINT_FLAGS=""
+FLINT_VERSION=""
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists flint; then
+  FLINT_FLAGS=$(pkg-config --cflags --libs flint)
+  FLINT_VERSION="$(pkg-config --modversion flint) (pkg-config)"
+elif command -v brew >/dev/null 2>&1 && brew --prefix flint >/dev/null 2>&1 \
+    && [ -d "$(brew --prefix flint)/include" ]; then
+  for pkg in flint gmp mpfr; do
+    prefix=$(brew --prefix "$pkg")
+    FLINT_FLAGS="$FLINT_FLAGS -I$prefix/include -L$prefix/lib"
+  done
+  FLINT_FLAGS="$FLINT_FLAGS -lflint -lmpfr -lgmp"
+  FLINT_VERSION="$(brew list --versions flint) (Homebrew)"
+fi
+HAVE_FLINT=0
+if [ -n "$FLINT_FLAGS" ]; then
+  # shellcheck disable=SC2086
+  if cc -O2 -o target/flint_mpoly_mul bench/baselines/flint_mpoly_mul.c $FLINT_FLAGS; then
+    HAVE_FLINT=1
+  fi
+fi
+if [ "$HAVE_FLINT" = 0 ]; then
+  echo "warning: FLINT not found or the baseline failed to build; measuring sparsemul only" >&2
+  echo "         (macOS: brew install flint pkg-config)" >&2
+fi
 {
   echo "# $(date -u +%FT%TZ) $(uname -srm)"
   echo "# $(rustc --version)"
-  echo "# flint $(pkg-config --modversion flint), cc: $(cc --version | head -1)"
+  if [ "$HAVE_FLINT" = 1 ]; then
+    echo "# flint $FLINT_VERSION, cc: $(cc --version | head -1)"
+  else
+    echo "# flint: not available (baseline skipped)"
+  fi
   echo "# cargo profile: release (opt-level 3, lto fat, codegen-units 1); baseline: cc -O2"
   echo "# repetitions: $REPS, threads: $THREADS"
   if [ "$(uname -s)" = Darwin ]; then echo "# $(sysctl -n machdep.cpu.brand_string)"; fi
@@ -42,13 +78,16 @@ INSTANCES=(
   "rand 8 12 20000"
   "rand 8 40 3000"  # almost no collisions
 )
+if [ -n "${ONLY:-}" ]; then INSTANCES=("$ONLY"); fi
 echo "family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check" > "$OUT.csv"
 for inst in "${INSTANCES[@]}"; do
   read -r family nvars k terms <<< "$inst"
   terms=${terms:-10000}
   for t in $THREADS; do
     for _ in $(seq "$REPS"); do
-      FLINT_DEFAULT_ONLY=1 ./target/flint_mpoly_mul "$family" "$nvars" "$k" "$t" 1 "$terms" | tee -a "$OUT.csv"
+      if [ "$HAVE_FLINT" = 1 ]; then
+        FLINT_DEFAULT_ONLY=1 ./target/flint_mpoly_mul "$family" "$nvars" "$k" "$t" 1 "$terms" | tee -a "$OUT.csv"
+      fi
       ./target/release/sparsemul_bench "$family" "$nvars" "$k" "$t" 1 "$terms" | grep -v '^#' | tee -a "$OUT.csv"
     done
   done

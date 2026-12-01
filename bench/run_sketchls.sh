@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Benchmark of record for crates/sketchls. Run inside `nix develop` on macOS native (Accelerate).
+# Benchmark of record for crates/sketchls, on macOS native (Accelerate). Needs only cargo there
+# (Rust 1.85 or later); Nix is optional. On Linux run inside `nix develop` (OpenBLAS).
 # Usage: bench/run_sketchls.sh [N] [D]   (defaults: 1000000 200; needs about 4 GB of free memory)
 set -euo pipefail
 cd "$(dirname "$0")/.."

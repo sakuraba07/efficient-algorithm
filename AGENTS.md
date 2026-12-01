@@ -40,6 +40,8 @@ nix develop -c gh run list       # CI の結果確認（gh は devShell の中�
 - 比較は素朴な実装ではなく、最先端の実用実装を相手に行う。
 - 計測では、マシン、コンパイラの版、最適化フラグ、反復回数を記録する。ホスト名などの個人を特定しうる情報は記録しない（`uname -a` ではなく `uname -srm`）。
 - 計測中は重い処理（Lean のビルドなど）を並行させない。
+- 計測スクリプト（`bench/run_*.sh`）は、macOS では Nix なしでも動くようにしておく（cargo と、FLINT を使うものは
+  Homebrew の `flint` と `pkg-config`）。使ったライブラリの版と入手元は `.meta` に記録する。
 
 ## 環境の制約と落とし穴
 
