@@ -8,10 +8,21 @@
 //! every table built so far, which may isolate further terms (peeling, as in invertible Bloom
 //! lookup tables); what is left is resolved with fresh, smaller tables. The result is finally
 //! checked by evaluating both sides at a random point.
-use crate::field::{MONT_R, Q, add, batch_inv, batch_inv_mont, mont, mul, sub, to_mont};
-use crate::ntt::{Tables, reduce_2q};
+//!
+//! For coefficients modulo an arbitrary `p`, the same computation carries the coefficients modulo
+//! one or two further NTT primes along (plain convolutions only), and the integer product is
+//! recovered by Chinese remaindering before the reduction modulo `p`.
+#![allow(clippy::needless_range_loop)]
+use crate::field::{
+    MONT_R, P1, P2, P3, Prime, Q, add, batch_inv, batch_inv_mont, mont, mul, sub, to_mont,
+};
+use crate::ntt::{Tables, reduce_2q_in};
 use crate::poly::{SparsePoly, SplitMix};
 use std::time::Instant;
+
+/// Largest table length (as a power of two): limited by the 2-adicity of the NTT primes and by
+/// the 32-bit bucket indices.
+const MAX_LOG_N: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -67,10 +78,12 @@ pub struct Stats {
     pub t_pointwise: f64,
     pub t_inverse: f64,
     pub t_subtract: f64,
+    pub t_extra: f64,
     pub t_scan: f64,
     pub t_peel: f64,
     pub t_sort: f64,
     pub t_verify: f64,
+    pub t_crt: f64,
 }
 
 #[derive(Debug)]
@@ -82,6 +95,8 @@ pub enum Error {
     TooManyRounds,
     /// The final random evaluation check failed.
     VerificationFailed,
+    /// The integer coefficients of the product may exceed the product of the three NTT primes.
+    CoefficientsTooLarge { bits: u32 },
 }
 
 /// Packing of the exponent vectors of the product into one integer below `Q`. Variable 0 is the
@@ -231,43 +246,88 @@ fn run_parallel<'a>(threads: usize, jobs: Vec<Box<dyn FnOnce() + Send + 'a>>) {
     });
 }
 
-/// Hashed images of a polynomial: `(bucket, c)` and `(bucket, c * e)` for every term `c x^e`.
-type Hashed = (Vec<(u32, u64)>, Vec<(u32, u64)>);
+/// Moduli of the extra coefficient images (see [`Term`]).
+const EXTRA_Q: [u64; 2] = [P2::Q, P3::Q];
 
-fn hashed_terms(poly: &SparsePoly, coeffs: &[u64], packed: &[u64], r: &[u64], mask: u64) -> Hashed {
-    let mut plain = Vec::with_capacity(poly.len());
-    let mut weighted = Vec::with_capacity(poly.len());
-    for (i, e) in poly.exps.chunks_exact(poly.nvars).enumerate() {
-        let mut h = 0u64;
-        for (ej, rj) in e.iter().zip(r) {
-            h = h.wrapping_add((*ej as u64).wrapping_mul(*rj));
-        }
-        let idx = (h & mask) as u32;
-        plain.push((idx, coeffs[i]));
-        weighted.push((idx, mul(coeffs[i], packed[i])));
-    }
-    (plain, weighted)
+#[inline(always)]
+fn sub_mod(a: u64, b: u64, q: u64) -> u64 {
+    if a >= b { a - b } else { a + q - b }
 }
 
-/// One hashed image of the residual product: bucket `i` holds the sum of `c` (in `plain`) and of
-/// `c * e` (in `weighted`) over the not yet recovered terms `c x^e` whose hash is `i`.
-struct Table {
+#[inline(always)]
+fn add_mod(a: u64, b: u64, q: u64) -> u64 {
+    let s = a + b;
+    if s >= q { s - q } else { s }
+}
+
+/// A term of the product: packed exponent `p`, coefficient `c` in the default field (scaled, see
+/// `mul_core`), and the coefficient modulo `E` further primes. The extra images ride along
+/// with every table operation, which is linear, so they need no exponent recovery of their own.
+#[derive(Clone, Copy)]
+struct Term<const E: usize> {
+    p: u64,
+    c: u64,
+    x: [u64; E],
+}
+
+/// One hashed image of the residual product: bucket `i` holds the sum of `c` (in `plain`), of
+/// `c * e` (in `weighted`) and of the extra coefficient images over the not yet recovered terms
+/// `c x^e` whose hash is `i`.
+struct Table<const E: usize> {
     plain: Vec<u64>,
     weighted: Vec<u64>,
+    extra: [Vec<u64>; E],
     r: Vec<u64>,
     mask: u64,
 }
 
+impl<const E: usize> Table<E> {
+    /// Splits the extra arrays into per-thread chunks of `span` buckets.
+    fn extra_chunks(extra: &mut [Vec<u64>; E], span: usize, count: usize) -> Vec<Vec<&mut [u64]>> {
+        let mut out: Vec<Vec<&mut [u64]>> = (0..count).map(|_| Vec::with_capacity(E)).collect();
+        for e in extra.iter_mut() {
+            for (t, chunk) in e.chunks_mut(span).enumerate() {
+                out[t].push(chunk);
+            }
+        }
+        out
+    }
+}
+
+/// The two inputs, packed: exponents as integers (see [`Layout`]), coefficients modulo the default
+/// prime (scaled) and modulo the extra primes.
+struct Inputs<'a, const E: usize> {
+    pf: &'a [u64],
+    pg: &'a [u64],
+    cf: &'a [u64],
+    cg: &'a [u64],
+    xf: [&'a [u64]; E],
+    xg: [&'a [u64]; E],
+}
+
+/// Transform tables of all the fields in use.
+struct Ntt {
+    t1: Tables<P1>,
+    t2: Tables<P2>,
+    t3: Tables<P3>,
+}
+
 /// Pointwise products in the transform domain: `a <- a * b` and, if given, `a1 <- a1 * b + a * b1`
 /// (results carry a Montgomery factor).
-fn pointwise(a: &mut [u64], a1: Option<&mut [u64]>, b: &[u64], b1: &[u64], threads: usize) {
+fn pointwise<P: Prime>(
+    a: &mut [u64],
+    a1: Option<&mut [u64]>,
+    b: &[u64],
+    b1: &[u64],
+    threads: usize,
+) {
     let chunk = a.len().div_ceil(threads.max(1)).max(1);
     match a1 {
         None => std::thread::scope(|scope| {
             for (a, b) in a.chunks_mut(chunk).zip(b.chunks(chunk)) {
                 scope.spawn(move || {
                     for (x, y) in a.iter_mut().zip(b) {
-                        *x = mont(reduce_2q(*x), reduce_2q(*y));
+                        *x = P::mont(reduce_2q_in::<P>(*x), reduce_2q_in::<P>(*y));
                     }
                 });
             }
@@ -280,10 +340,10 @@ fn pointwise(a: &mut [u64], a1: Option<&mut [u64]>, b: &[u64], b1: &[u64], threa
             {
                 scope.spawn(move || {
                     for i in 0..a.len() {
-                        let (x, x1) = (reduce_2q(a[i]), reduce_2q(a1[i]));
-                        let (y, y1) = (reduce_2q(b[i]), reduce_2q(b1[i]));
-                        a[i] = mont(x, y);
-                        a1[i] = add(mont(x1, y), mont(x, y1));
+                        let (x, x1) = (reduce_2q_in::<P>(a[i]), reduce_2q_in::<P>(a1[i]));
+                        let (y, y1) = (reduce_2q_in::<P>(b[i]), reduce_2q_in::<P>(b1[i]));
+                        a[i] = P::mont(x, y);
+                        a1[i] = P::add(P::mont(x1, y), P::mont(x, y1));
                     }
                 });
             }
@@ -291,37 +351,88 @@ fn pointwise(a: &mut [u64], a1: Option<&mut [u64]>, b: &[u64], b1: &[u64], threa
     }
 }
 
+/// Cyclic product of two hashed coefficient images in the field `P`.
+fn plain_product<P: Prime>(
+    tb: &Tables<P>,
+    idx_f: &[u32],
+    cf: &[u64],
+    idx_g: &[u32],
+    cg: &[u64],
+    n: usize,
+    threads: usize,
+) -> Vec<u64> {
+    let hf: Vec<(u32, u64)> = idx_f.iter().copied().zip(cf.iter().copied()).collect();
+    let hg: Vec<(u32, u64)> = idx_g.iter().copied().zip(cg.iter().copied()).collect();
+    let (mut a, mut b) = (vec![0u64; n], vec![0u64; n]);
+    let per = threads.div_ceil(2).max(1);
+    {
+        let (a, b, hf, hg) = (&mut a, &mut b, &hf, &hg);
+        run_parallel(
+            threads,
+            vec![
+                Box::new(move || tb.forward_sparse(a, hf, per)),
+                Box::new(move || tb.forward_sparse(b, hg, per)),
+            ],
+        );
+    }
+    pointwise::<P>(&mut a, None, &b, &[], threads);
+    drop(b);
+    tb.inverse_par(&mut a, P::MONT_R, threads);
+    a
+}
+
 /// Builds the table of the full product `f * g` for the hash `r` (length `2^log_n`).
 ///
 /// With `probe`, the plain product is computed first and the function returns `Err(empty)` if
 /// fewer than 16 buckets are empty (the table is too small to be useful), before spending the
-/// other half of the work.
+/// rest of the work.
 #[allow(clippy::too_many_arguments)]
-fn product_table(
-    f: &SparsePoly,
-    g: &SparsePoly,
-    cf: &[u64],
-    cg: &[u64],
-    pf: &[u64],
-    pg: &[u64],
+fn product_table<const E: usize>(
+    input: &Inputs<E>,
+    layout: &Layout,
     r: Vec<u64>,
     log_n: u32,
-    tb: &Tables,
+    ntt: &Ntt,
     threads: usize,
     probe: bool,
     stats: &mut Stats,
-) -> Result<Table, usize> {
+) -> Result<Table<E>, usize> {
     let n = 1usize << log_n;
     let mask = (n - 1) as u64;
+    let tb = &ntt.t1;
     let t0 = Instant::now();
-    let ((hf, hf1), (hg, hg1)) = (
-        hashed_terms(f, cf, pf, &r, mask),
-        hashed_terms(g, cg, pg, &r, mask),
+    let idx_f: Vec<u32> = input
+        .pf
+        .iter()
+        .map(|&p| layout.hash(p, &r, mask) as u32)
+        .collect();
+    let idx_g: Vec<u32> = input
+        .pg
+        .iter()
+        .map(|&p| layout.hash(p, &r, mask) as u32)
+        .collect();
+    let hashed = |idx: &[u32], c: &[u64], p: Option<&[u64]>| -> Vec<(u32, u64)> {
+        match p {
+            None => idx.iter().copied().zip(c.iter().copied()).collect(),
+            Some(p) => idx
+                .iter()
+                .zip(c.iter().zip(p))
+                .map(|(&i, (&c, &p))| (i, mul(c, p)))
+                .collect(),
+        }
+    };
+    let (hf, hg) = (
+        hashed(&idx_f, input.cf, None),
+        hashed(&idx_g, input.cg, None),
     );
+    let hf1 = hashed(&idx_f, input.cf, Some(input.pf));
+    let hg1 = hashed(&idx_g, input.cg, Some(input.pg));
     let (mut a, mut b) = (vec![0u64; n], vec![0u64; n]);
+    let (mut a1, mut b1) = (vec![0u64; n], vec![0u64; n]);
     stats.t_fill += t0.elapsed().as_secs_f64();
 
-    if probe {
+    let plain = if probe {
+        // The output size is still unknown: decide on the plain product alone.
         let t0 = Instant::now();
         let per = threads.div_ceil(2).max(1);
         {
@@ -337,7 +448,7 @@ fn product_table(
         stats.t_forward += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         let mut c = a.clone();
-        pointwise(&mut c, None, &b, &[], threads);
+        pointwise::<P1>(&mut c, None, &b, &[], threads);
         tb.inverse_par(&mut c, MONT_R, threads);
         stats.t_inverse += t0.elapsed().as_secs_f64();
         let empty = c.iter().filter(|x| **x == 0).count();
@@ -345,7 +456,6 @@ fn product_table(
             return Err(empty);
         }
         let t0 = Instant::now();
-        let (mut a1, mut b1) = (vec![0u64; n], vec![0u64; n]);
         {
             let (a1, b1, hf1, hg1) = (&mut a1, &mut b1, &hf1, &hg1);
             run_parallel(
@@ -358,61 +468,69 @@ fn product_table(
         }
         stats.t_forward += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
-        pointwise(&mut a, Some(&mut a1), &b, &b1, threads);
+        pointwise::<P1>(&mut a, Some(&mut a1), &b, &b1, threads);
         drop(a);
         drop(b);
         drop(b1);
         tb.inverse_par(&mut a1, MONT_R, threads);
         stats.t_inverse += t0.elapsed().as_secs_f64();
-        return Ok(Table {
-            plain: c,
-            weighted: a1,
-            r,
-            mask,
-        });
-    }
+        c
+    } else {
+        let t0 = Instant::now();
+        {
+            // Four transforms: spread the threads over them.
+            let per = threads.div_ceil(4).max(1);
+            let (a, a1, b, b1) = (&mut a, &mut a1, &mut b, &mut b1);
+            let (hf, hf1, hg, hg1) = (&hf, &hf1, &hg, &hg1);
+            run_parallel(
+                threads,
+                vec![
+                    Box::new(move || tb.forward_sparse(a, hf, per)),
+                    Box::new(move || tb.forward_sparse(a1, hf1, per)),
+                    Box::new(move || tb.forward_sparse(b, hg, per)),
+                    Box::new(move || tb.forward_sparse(b1, hg1, per)),
+                ],
+            );
+        }
+        stats.t_forward += t0.elapsed().as_secs_f64();
 
-    let t0 = Instant::now();
-    let (mut a1, mut b1) = (vec![0u64; n], vec![0u64; n]);
-    {
-        // Four transforms: spread the threads over them.
-        let per = threads.div_ceil(4).max(1);
-        let (a, a1, b, b1) = (&mut a, &mut a1, &mut b, &mut b1);
-        let (hf, hf1, hg, hg1) = (&hf, &hf1, &hg, &hg1);
-        run_parallel(
-            threads,
-            vec![
-                Box::new(move || tb.forward_sparse(a, hf, per)),
-                Box::new(move || tb.forward_sparse(a1, hf1, per)),
-                Box::new(move || tb.forward_sparse(b, hg, per)),
-                Box::new(move || tb.forward_sparse(b1, hg1, per)),
-            ],
-        );
-    }
-    stats.t_forward += t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        pointwise::<P1>(&mut a, Some(&mut a1), &b, &b1, threads);
+        drop(b);
+        drop(b1);
+        stats.t_pointwise += t0.elapsed().as_secs_f64();
 
-    let t0 = Instant::now();
-    pointwise(&mut a, Some(&mut a1), &b, &b1, threads);
-    drop(b);
-    drop(b1);
-    stats.t_pointwise += t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        {
+            let per = threads.div_ceil(2).max(1);
+            let (a, a1) = (&mut a, &mut a1);
+            run_parallel(
+                threads,
+                vec![
+                    Box::new(move || tb.inverse_par(a, MONT_R, per)),
+                    Box::new(move || tb.inverse_par(a1, MONT_R, per)),
+                ],
+            );
+        }
+        stats.t_inverse += t0.elapsed().as_secs_f64();
+        a
+    };
 
+    // Coefficient images modulo the extra primes: plain products only.
     let t0 = Instant::now();
-    {
-        let per = threads.div_ceil(2).max(1);
-        let (a, a1) = (&mut a, &mut a1);
-        run_parallel(
-            threads,
-            vec![
-                Box::new(move || tb.inverse_par(a, MONT_R, per)),
-                Box::new(move || tb.inverse_par(a1, MONT_R, per)),
-            ],
-        );
-    }
-    stats.t_inverse += t0.elapsed().as_secs_f64();
+    let extra: [Vec<u64>; E] = std::array::from_fn(|k| {
+        let (xf, xg) = (input.xf[k], input.xg[k]);
+        if k == 0 {
+            plain_product::<P2>(&ntt.t2, &idx_f, xf, &idx_g, xg, n, threads)
+        } else {
+            plain_product::<P3>(&ntt.t3, &idx_f, xf, &idx_g, xg, n, threads)
+        }
+    });
+    stats.t_extra += t0.elapsed().as_secs_f64();
     Ok(Table {
-        plain: a,
+        plain,
         weighted: a1,
+        extra,
         r,
         mask,
     })
@@ -424,9 +542,9 @@ fn product_table(
 ///
 /// Large batches are first partitioned by bucket range, so that the updates of one partition stay
 /// in cache; each thread then owns a contiguous range of partitions.
-fn remove_terms(
-    table: &mut Table,
-    terms: &[(u64, u64)],
+fn remove_terms<const E: usize>(
+    table: &mut Table<E>,
+    terms: &[Term<E>],
     layout: &Layout,
     threads: usize,
     collect: bool,
@@ -436,10 +554,13 @@ fn remove_terms(
     let (r, mask) = (&table.r, table.mask);
     let mut touched = Vec::new();
     if terms.len() < 1 << 14 || log_n <= 16 {
-        for &(p, c) in terms {
-            let i = layout.hash(p, r, mask) as usize;
-            table.plain[i] = sub(table.plain[i], c);
-            table.weighted[i] = sub(table.weighted[i], mul(c, p));
+        for t in terms {
+            let i = layout.hash(t.p, r, mask) as usize;
+            table.plain[i] = sub(table.plain[i], t.c);
+            table.weighted[i] = sub(table.weighted[i], mul(t.c, t.p));
+            for k in 0..E {
+                table.extra[k][i] = sub_mod(table.extra[k][i], t.x[k], EXTRA_Q[k]);
+            }
             if collect && table.plain[i] != 0 {
                 touched.push(i as u32);
             }
@@ -453,19 +574,22 @@ fn remove_terms(
     let parts = 1usize << part_bits;
     let shift = log_n - part_bits;
     let parts_per_thread = parts.div_ceil(threads);
+    let span = parts_per_thread << shift;
     for batch in terms.chunks(1 << 22) {
         let chunk = batch.len().div_ceil(threads);
-        let buffers: Vec<Vec<Vec<(u32, u64, u64)>>> = std::thread::scope(|scope| {
+        // (bucket, c, c * p, extra images)
+        type Entry<const E: usize> = (u32, u64, u64, [u64; E]);
+        let buffers: Vec<Vec<Vec<Entry<E>>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .chunks(chunk)
                 .map(|part| {
                     scope.spawn(move || {
-                        let mut local: Vec<Vec<(u32, u64, u64)>> = (0..parts)
+                        let mut local: Vec<Vec<Entry<E>>> = (0..parts)
                             .map(|_| Vec::with_capacity(part.len() / parts * 5 / 4 + 16))
                             .collect();
-                        for &(p, c) in part {
-                            let i = layout.hash(p, r, mask);
-                            local[(i >> shift) as usize].push((i as u32, c, mul(c, p)));
+                        for t in part {
+                            let i = layout.hash(t.p, r, mask);
+                            local[(i >> shift) as usize].push((i as u32, t.c, mul(t.c, t.p), t.x));
                         }
                         local
                     })
@@ -474,24 +598,29 @@ fn remove_terms(
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let buffers = &buffers;
-        let span = parts_per_thread << shift;
+        let count = n.div_ceil(span);
+        let extras = Table::<E>::extra_chunks(&mut table.extra, span, count);
         let found: Vec<Vec<u32>> = std::thread::scope(|scope| {
             let handles: Vec<_> = table
                 .plain
                 .chunks_mut(span)
                 .zip(table.weighted.chunks_mut(span))
+                .zip(extras)
                 .enumerate()
-                .map(|(t, (plain, weighted))| {
+                .map(|(t, ((plain, weighted), mut extra))| {
                     scope.spawn(move || {
                         let lo = t * span;
                         let mut touched = Vec::new();
                         let first = t * parts_per_thread;
                         for k in first..(first + parts_per_thread).min(parts) {
                             for local in buffers {
-                                for &(i, c, cp) in &local[k] {
+                                for &(i, c, cp, x) in &local[k] {
                                     let j = i as usize - lo;
                                     plain[j] = sub(plain[j], c);
                                     weighted[j] = sub(weighted[j], cp);
+                                    for e in 0..E {
+                                        extra[e][j] = sub_mod(extra[e][j], x[e], EXTRA_Q[e]);
+                                    }
                                     if collect && plain[j] != 0 {
                                         touched.push(i);
                                     }
@@ -514,22 +643,25 @@ fn remove_terms(
     touched
 }
 
-/// A term found alone in a bucket: `(packed exponent, coefficient, bucket)`.
-type Found = (u64, u64, u32);
-
 /// Scans a table: removes the terms sitting alone in a bucket from it and returns them, plus the
 /// number of buckets that were empty.
-fn scan_table(table: &mut Table, layout: &Layout, threads: usize) -> (Vec<Found>, usize) {
+fn scan_table<const E: usize>(
+    table: &mut Table<E>,
+    layout: &Layout,
+    threads: usize,
+) -> (Vec<Term<E>>, usize) {
     let n = table.plain.len();
     let chunk = n.div_ceil(threads.max(1));
     let (r, mask) = (&table.r, table.mask);
-    let parts: Vec<(Vec<Found>, usize)> = std::thread::scope(|scope| {
+    let extras = Table::<E>::extra_chunks(&mut table.extra, chunk, n.div_ceil(chunk));
+    let parts: Vec<(Vec<Term<E>>, usize)> = std::thread::scope(|scope| {
         let handles: Vec<_> = table
             .plain
             .chunks_mut(chunk)
             .zip(table.weighted.chunks_mut(chunk))
+            .zip(extras)
             .enumerate()
-            .map(|(k, (plain, weighted))| {
+            .map(|(k, ((plain, weighted), mut extra))| {
                 scope.spawn(move || {
                     let lo = k * chunk;
                     let mut found = Vec::new();
@@ -555,9 +687,9 @@ fn scan_table(table: &mut Table, layout: &Layout, threads: usize) -> (Vec<Found>
                         for (&i, &ci) in idxs.iter().zip(&invs) {
                             let i = i as usize;
                             let p = mont(weighted[i], ci);
-                            let bucket = (lo + i) as u64;
-                            if layout.hash_checked(p, r, mask) == Some(bucket) {
-                                found.push((p, plain[i], bucket as u32));
+                            if layout.hash_checked(p, r, mask) == Some((lo + i) as u64) {
+                                let x = std::array::from_fn(|e| std::mem::take(&mut extra[e][i]));
+                                found.push(Term { p, c: plain[i], x });
                                 plain[i] = 0;
                                 weighted[i] = 0;
                             }
@@ -582,20 +714,20 @@ fn scan_table(table: &mut Table, layout: &Layout, threads: usize) -> (Vec<Found>
 /// A term that also sits alone in a bucket of one of the `earlier` tables is skipped: it was
 /// already reported when that table was inspected in the same wave (a bucket can only come to
 /// hold a single term through a removal, and every bucket touched by a removal is inspected).
-fn inspect_buckets(
-    table: &Table,
-    earlier: &[Table],
+fn inspect_buckets<const E: usize>(
+    table: &Table<E>,
+    earlier: &[Table<E>],
     buckets: &[u32],
     layout: &Layout,
     threads: usize,
-) -> Vec<(u64, u64)> {
+) -> Vec<Term<E>> {
     let threads = if buckets.len() < 4096 {
         1
     } else {
         threads.max(1)
     };
     let chunk = buckets.len().div_ceil(threads).max(1);
-    let parts: Vec<Vec<(u64, u64)>> = std::thread::scope(|scope| {
+    let parts: Vec<Vec<Term<E>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = buckets
             .chunks(chunk)
             .map(|part| {
@@ -608,21 +740,23 @@ fn inspect_buckets(
                         invs.extend(block.iter().map(|&i| table.plain[i as usize].max(1)));
                         batch_inv_mont(&mut invs, &mut scratch);
                         for (&i, &ci) in block.iter().zip(&invs) {
-                            let c = table.plain[i as usize];
+                            let i = i as usize;
+                            let c = table.plain[i];
                             if c == 0 {
                                 continue;
                             }
-                            let p = mont(table.weighted[i as usize], ci);
+                            let cp = table.weighted[i];
+                            let p = mont(cp, ci);
                             if layout.hash_checked(p, &table.r, table.mask) != Some(i as u64) {
                                 continue;
                             }
-                            let cp = table.weighted[i as usize];
                             let duplicate = earlier.iter().any(|t| {
                                 let k = layout.hash(p, &t.r, t.mask) as usize;
                                 t.plain[k] == c && t.weighted[k] == cp
                             });
                             if !duplicate {
-                                found.push((p, c));
+                                let x = std::array::from_fn(|e| table.extra[e][i]);
+                                found.push(Term { p, c, x });
                             }
                         }
                     }
@@ -637,16 +771,16 @@ fn inspect_buckets(
 
 /// Splits `known` into `parts` ranges of packed exponents and sorts each (largest first), so that
 /// the concatenation is sorted.
-fn parallel_sort(known: Vec<(u64, u64)>, parts: usize) -> Vec<Vec<(u64, u64)>> {
+fn parallel_sort<const E: usize>(known: Vec<Term<E>>, parts: usize) -> Vec<Vec<Term<E>>> {
     if parts <= 1 || known.len() < 1 << 16 {
         let mut k = known;
-        k.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+        k.sort_unstable_by_key(|t| std::cmp::Reverse(t.p));
         return vec![k];
     }
     let mut sample: Vec<u64> = known
         .iter()
         .step_by(known.len() / 4096)
-        .map(|t| t.0)
+        .map(|t| t.p)
         .collect();
     sample.sort_unstable_by(|x, y| y.cmp(x));
     // Splitter j is the smallest key of part j (parts are in decreasing key order).
@@ -655,16 +789,16 @@ fn parallel_sort(known: Vec<(u64, u64)>, parts: usize) -> Vec<Vec<(u64, u64)>> {
         .collect();
     let splitters = &splitters;
     let chunk = known.len().div_ceil(parts);
-    let local: Vec<Vec<Vec<(u64, u64)>>> = std::thread::scope(|scope| {
+    let local: Vec<Vec<Vec<Term<E>>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = known
             .chunks(chunk)
             .map(|part| {
                 scope.spawn(move || {
-                    let mut buckets: Vec<Vec<(u64, u64)>> = (0..parts)
+                    let mut buckets: Vec<Vec<Term<E>>> = (0..parts)
                         .map(|_| Vec::with_capacity(part.len() / parts * 5 / 4 + 16))
                         .collect();
                     for &t in part {
-                        buckets[splitters.partition_point(|&s| s > t.0)].push(t);
+                        buckets[splitters.partition_point(|&s| s > t.p)].push(t);
                     }
                     buckets
                 })
@@ -678,12 +812,12 @@ fn parallel_sort(known: Vec<(u64, u64)>, parts: usize) -> Vec<Vec<(u64, u64)>> {
         let handles: Vec<_> = (0..parts)
             .map(|j| {
                 scope.spawn(move || {
-                    let mut all: Vec<(u64, u64)> =
+                    let mut all: Vec<Term<E>> =
                         Vec::with_capacity(local.iter().map(|l| l[j].len()).sum());
                     for l in local {
                         all.extend_from_slice(&l[j]);
                     }
-                    all.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+                    all.sort_unstable_by_key(|t| std::cmp::Reverse(t.p));
                     all
                 })
             })
@@ -692,35 +826,124 @@ fn parallel_sort(known: Vec<(u64, u64)>, parts: usize) -> Vec<Vec<(u64, u64)>> {
     })
 }
 
-/// Product of two sparse polynomials (terms sorted lexicographically, largest first).
-pub fn mul_sparse(
-    f: &SparsePoly,
-    g: &SparsePoly,
-    opts: &Options,
-) -> Result<(SparsePoly, Stats), Error> {
-    assert_eq!(f.nvars, g.nvars);
-    let nvars = f.nvars;
-    let mut stats = Stats::default();
-    if f.is_empty() || g.is_empty() {
-        return Ok((
-            SparsePoly {
-                nvars,
-                exps: vec![],
-                coeffs: vec![],
-            },
-            stats,
-        ));
+/// Concatenates per-thread pieces into one vector, copying in parallel.
+fn concat_parallel<T: Copy + Default + Send + Sync>(pieces: &[Vec<T>]) -> Vec<T> {
+    let total: usize = pieces.iter().map(|p| p.len()).sum();
+    let mut out = vec![T::default(); total];
+    std::thread::scope(|scope| {
+        let mut rest = &mut out[..];
+        for piece in pieces {
+            let (dst, r) = rest.split_at_mut(piece.len());
+            rest = r;
+            scope.spawn(move || dst.copy_from_slice(piece));
+        }
+    });
+    out
+}
+
+/// Value of a polynomial given by packed exponents and coefficients in the field `P`.
+fn eval_packed<P: Prime>(
+    layout: &Layout,
+    packed: &[u64],
+    coeffs: &[u64],
+    point: &[u64],
+    threads: usize,
+) -> u64 {
+    if packed.is_empty() {
+        return 0;
     }
-    let layout = Layout::new(f, g)?;
-    let layout = &layout;
-    let pf: Vec<u64> = f.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
-    let pg: Vec<u64> = g.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    // Powers in Montgomery form: one Montgomery product per use.
+    let tables: Vec<Vec<u64>> = point
+        .iter()
+        .zip(&layout.bounds)
+        .map(|(&x, &bound)| {
+            let mut t = Vec::with_capacity(bound as usize + 1);
+            let mut acc = P::to_mont(1);
+            for _ in 0..=bound {
+                t.push(acc);
+                acc = P::mul(acc, x);
+            }
+            t
+        })
+        .collect();
+    let tables = &tables;
+    let chunk = packed.len().div_ceil(threads.max(1));
+    let partial: Vec<u64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = packed
+            .chunks(chunk)
+            .zip(coeffs.chunks(chunk))
+            .map(|(packed, coeffs)| {
+                scope.spawn(move || {
+                    let mut total = 0u64;
+                    for (&p, &c) in packed.iter().zip(coeffs) {
+                        let mut term = c;
+                        layout.for_each_field(p, |j, ej| {
+                            if ej != 0 {
+                                term = P::mont(term, tables[j][ej as usize]);
+                            }
+                        });
+                        total = P::add(total, term);
+                    }
+                    total
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    partial.into_iter().fold(0, P::add)
+}
+
+/// Checks `f * g = h` at a random point of the field `P`.
+#[allow(clippy::too_many_arguments)]
+fn check_product<P: Prime>(
+    layout: &Layout,
+    pf: &[u64],
+    cf: &[u64],
+    pg: &[u64],
+    cg: &[u64],
+    ph: &[u64],
+    ch: &[u64],
+    rng: &mut SplitMix,
+    threads: usize,
+) -> bool {
+    let point: Vec<u64> = layout.bounds.iter().map(|_| rng.next() % P::Q).collect();
+    let lhs = P::mul(
+        eval_packed::<P>(layout, pf, cf, &point, threads),
+        eval_packed::<P>(layout, pg, cg, &point, threads),
+    );
+    lhs == eval_packed::<P>(layout, ph, ch, &point, threads)
+}
+
+/// The product in packed form: exponents (sorted, largest first), coefficients in the default
+/// field and modulo the extra primes.
+struct Packed<const E: usize> {
+    exps: Vec<u64>,
+    coeffs: Vec<u64>,
+    extra: [Vec<u64>; E],
+}
+
+/// Core of the multiplication. `pf`, `pg` are packed exponents; `cf`, `cg` the coefficients in the
+/// default field; `xf`, `xg` their images modulo the extra primes.
+#[allow(clippy::too_many_arguments)]
+fn mul_core<const E: usize>(
+    layout: &Layout,
+    pf: &[u64],
+    pg: &[u64],
+    cf: &[u64],
+    cg: &[u64],
+    xf: [&[u64]; E],
+    xg: [&[u64]; E],
+    opts: &Options,
+    stats: &mut Stats,
+) -> Result<Packed<E>, Error> {
+    let nvars = layout.bounds.len();
     let threads = opts.threads.max(1);
     let mut rng = SplitMix(opts.seed);
 
-    // Substitute x_j -> rho_j x_j with random rho_j. Coefficients of distinct terms then look
-    // independent, so a bucket holding several terms does not pass for a single term (with
-    // structured coefficients, e.g. two equal ones, the quotient would be the average exponent).
+    // Substitute x_j -> rho_j x_j with random rho_j (in the default field only). Coefficients of
+    // distinct terms then look independent, so a bucket holding several terms does not pass for a
+    // single term (with structured coefficients, e.g. two equal ones, the quotient would be the
+    // average exponent).
     let t0 = Instant::now();
     let rhos: Vec<u64> = (0..nvars).map(|_| 1 + rng.next() % (Q - 1)).collect();
     // Powers in Montgomery form: one Montgomery product per use.
@@ -739,28 +962,40 @@ pub fn mul_sparse(
             .collect()
     };
     let scale = power_tables(&rhos);
-    let scaled = |poly: &SparsePoly| -> Vec<u64> {
-        poly.exps
-            .chunks_exact(nvars)
-            .zip(&poly.coeffs)
-            .map(|(e, &c)| {
+    let scaled = |packed: &[u64], coeffs: &[u64]| -> Vec<u64> {
+        packed
+            .iter()
+            .zip(coeffs)
+            .map(|(&p, &c)| {
                 let mut c = c;
-                for (j, &ej) in e.iter().enumerate() {
+                layout.for_each_field(p, |j, ej| {
                     if ej != 0 {
                         c = mont(c, scale[j][ej as usize]);
                     }
-                }
+                });
                 c
             })
             .collect()
     };
-    let (cf, cg) = (scaled(f), scaled(g));
+    let (sf, sg) = (scaled(pf, cf), scaled(pg, cg));
     stats.t_scale += t0.elapsed().as_secs_f64();
+    let input = Inputs {
+        pf,
+        pg,
+        cf: &sf,
+        cg: &sg,
+        xf,
+        xg,
+    };
 
-    let mut ntt: Tables = Tables::new(1, 1);
-    let mut tables: Vec<Table> = Vec::new();
-    let mut known: Vec<(u64, u64)> = Vec::new();
-    let max_len = f.len().max(g.len());
+    let mut ntt = Ntt {
+        t1: Tables::new(1, 1),
+        t2: Tables::new(1, 1),
+        t3: Tables::new(1, 1),
+    };
+    let mut tables: Vec<Table<E>> = Vec::new();
+    let mut known: Vec<Term<E>> = Vec::new();
+    let max_len = pf.len().max(pg.len());
     let mut log_n = (usize::BITS - (2 * max_len - 1).leading_zeros()).max(8);
     let mut done = false;
     let mut probing = true;
@@ -768,14 +1003,17 @@ pub fn mul_sparse(
     for _round in 0..64 {
         let n = 1usize << log_n;
         let t0 = Instant::now();
-        ntt.extend_to(log_n, threads);
-        let tb = &ntt;
+        ntt.t1.extend_to(log_n, threads);
+        if E >= 1 {
+            ntt.t2.extend_to(log_n, threads);
+        }
+        if E >= 2 {
+            ntt.t3.extend_to(log_n, threads);
+        }
         stats.t_tables += t0.elapsed().as_secs_f64();
 
         let r: Vec<u64> = (0..nvars).map(|_| rng.next()).collect();
-        let built = product_table(
-            f, g, &cf, &cg, &pf, &pg, r, log_n, tb, threads, probing, &mut stats,
-        );
+        let built = product_table(&input, layout, r, log_n, &ntt, threads, probing, stats);
         let mut table = match built {
             Ok(table) => table,
             Err(empty) => {
@@ -787,7 +1025,7 @@ pub fn mul_sparse(
                     unresolved_buckets: n - empty,
                     empty_buckets: empty,
                 });
-                log_n = (log_n + 2).min(40);
+                log_n = (log_n + 2).min(MAX_LOG_N);
                 continue;
             }
         };
@@ -810,7 +1048,12 @@ pub fn mul_sparse(
                 unresolved_buckets: n - empty,
                 empty_buckets: empty,
             });
-            log_n = (log_n + 2).min(40);
+            // The scan removed what it found from this table only; keep those terms.
+            known.extend_from_slice(&found);
+            for t in tables.iter_mut() {
+                remove_terms(t, &found, layout, threads, false);
+            }
+            log_n = (log_n + 2).min(MAX_LOG_N);
             continue;
         }
 
@@ -821,15 +1064,14 @@ pub fn mul_sparse(
         let before = known.len();
         // A heavily loaded table has almost no bucket with a single term: not worth keeping.
         let keep = empty as f64 >= opts.keep_empty_fraction * n as f64;
-        let mut wave: Vec<(u64, u64)> = found.iter().map(|&(p, c, _)| (p, c)).collect();
-        drop(found);
+        let mut wave = found;
         tables.push(table);
         let cur = tables.len() - 1;
         // The scan already removed the first wave from the fresh table itself.
         let mut skip_newest = true;
         while !wave.is_empty() {
             known.extend_from_slice(&wave);
-            let mut next: Vec<(u64, u64)> = Vec::new();
+            let mut next: Vec<Term<E>> = Vec::new();
             let upto = if skip_newest { cur } else { tables.len() };
             skip_newest = false;
             for j in 0..upto {
@@ -884,7 +1126,7 @@ pub fn mul_sparse(
             .min(opts.multiplicity_cap * unresolved as f64)
             .max(2.0 * unresolved as f64);
         let want = (opts.alpha * remaining).ceil().max(256.0) as usize;
-        log_n = (usize::BITS - (want - 1).leading_zeros()).clamp(8, 40);
+        log_n = (usize::BITS - (want - 1).leading_zeros()).clamp(8, MAX_LOG_N);
         if !keep {
             tables.pop();
         } else if tables.len() > opts.max_tables.max(1) {
@@ -897,88 +1139,285 @@ pub fn mul_sparse(
     drop(tables);
 
     // Sort, merge and undo the scaling. A wrongly accepted term is cancelled later (the residual
-    // is always exact), so equal exponents are merged and zeros dropped.
+    // is always exact, in every field), so equal exponents are merged and zeros dropped.
     let t0 = Instant::now();
     let mut inv_rhos = rhos.clone();
     batch_inv(&mut inv_rhos);
     let inv_scale = power_tables(&inv_rhos);
     let inv_scale = &inv_scale;
     let sorted = parallel_sort(known, threads);
-    let pieces: Vec<(Vec<u32>, Vec<u64>)> = std::thread::scope(|scope| {
+    type Piece<const E: usize> = (Vec<u64>, Vec<u64>, [Vec<u64>; E]);
+    let pieces: Vec<Piece<E>> = std::thread::scope(|scope| {
         let handles: Vec<_> = sorted
             .iter()
             .map(|part| {
                 scope.spawn(move || {
-                    let mut exps = Vec::with_capacity(part.len() * nvars);
+                    let mut exps = Vec::with_capacity(part.len());
                     let mut coeffs = Vec::with_capacity(part.len());
+                    let mut extra: [Vec<u64>; E] =
+                        std::array::from_fn(|_| Vec::with_capacity(part.len()));
                     let mut i = 0;
                     while i < part.len() {
-                        let p = part[i].0;
-                        let mut c = part[i].1;
+                        let Term { p, mut c, mut x } = part[i];
                         i += 1;
-                        while i < part.len() && part[i].0 == p {
-                            c = add(c, part[i].1);
+                        while i < part.len() && part[i].p == p {
+                            c = add(c, part[i].c);
+                            for k in 0..E {
+                                x[k] = add_mod(x[k], part[i].x[k], EXTRA_Q[k]);
+                            }
                             i += 1;
                         }
-                        if c == 0 {
+                        if c == 0 && x.iter().all(|v| *v == 0) {
                             continue;
                         }
                         layout.for_each_field(p, |j, ej| {
-                            exps.push(ej as u32);
                             if ej != 0 {
                                 c = mont(c, inv_scale[j][ej as usize]);
                             }
                         });
+                        exps.push(p);
                         coeffs.push(c);
+                        for k in 0..E {
+                            extra[k].push(x[k]);
+                        }
                     }
-                    (exps, coeffs)
+                    (exps, coeffs, extra)
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let total: usize = pieces.iter().map(|p| p.1.len()).sum();
-    let mut exps = vec![0u32; total * nvars];
-    let mut coeffs = vec![0u64; total];
-    std::thread::scope(|scope| {
-        let (mut exps_rest, mut coeffs_rest) = (&mut exps[..], &mut coeffs[..]);
-        for (e, c) in &pieces {
-            let (e_dst, er) = exps_rest.split_at_mut(e.len());
-            let (c_dst, cr) = coeffs_rest.split_at_mut(c.len());
-            exps_rest = er;
-            coeffs_rest = cr;
-            scope.spawn(move || {
-                e_dst.copy_from_slice(e);
-                c_dst.copy_from_slice(c);
-            });
+    drop(sorted);
+    let (mut e_parts, mut c_parts) = (Vec::new(), Vec::new());
+    let mut x_parts: [Vec<Vec<u64>>; E] = std::array::from_fn(|_| Vec::new());
+    for (e, c, x) in pieces {
+        e_parts.push(e);
+        c_parts.push(c);
+        for (k, xk) in x.into_iter().enumerate() {
+            x_parts[k].push(xk);
         }
-    });
-    drop(pieces);
-    let h = SparsePoly {
-        nvars,
-        exps,
-        coeffs,
+    }
+    let product = Packed {
+        exps: concat_parallel(&e_parts),
+        coeffs: concat_parallel(&c_parts),
+        extra: std::array::from_fn(|k| concat_parallel(&x_parts[k])),
     };
     stats.t_sort += t0.elapsed().as_secs_f64();
 
     if opts.verify {
         let t0 = Instant::now();
-        let point: Vec<u64> = (0..nvars).map(|_| rng.next() % Q).collect();
-        let lhs = mul(f.evaluate(&point), g.evaluate(&point));
-        let bounds: Vec<u32> = layout.bounds.iter().map(|b| *b as u32).collect();
-        let ok = lhs == h.evaluate_bounded(&point, &bounds, threads);
+        let h = &product;
+        let mut ok = check_product::<P1>(
+            layout, pf, cf, pg, cg, &h.exps, &h.coeffs, &mut rng, threads,
+        );
+        for k in 0..E {
+            let (xh, r) = (&h.extra[k], &mut rng);
+            ok &= if k == 0 {
+                check_product::<P2>(layout, pf, xf[k], pg, xg[k], &h.exps, xh, r, threads)
+            } else {
+                check_product::<P3>(layout, pf, xf[k], pg, xg[k], &h.exps, xh, r, threads)
+            };
+        }
         stats.t_verify += t0.elapsed().as_secs_f64();
         if !ok {
             return Err(Error::VerificationFailed);
         }
     }
-    Ok((h, stats))
+    Ok(product)
+}
+
+/// Unpacks sorted packed exponents into exponent vectors (in parallel).
+fn unpack_exponents(layout: &Layout, packed: &[u64], threads: usize) -> Vec<u32> {
+    let nvars = layout.bounds.len();
+    let mut exps = vec![0u32; packed.len() * nvars];
+    let chunk = packed.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        for (dst, src) in exps.chunks_mut(chunk * nvars).zip(packed.chunks(chunk)) {
+            scope.spawn(move || {
+                for (out, &p) in dst.chunks_exact_mut(nvars).zip(src) {
+                    layout.for_each_field(p, |j, ej| out[j] = ej as u32);
+                }
+            });
+        }
+    });
+    exps
+}
+
+/// Product of two sparse polynomials over the default field (coefficients modulo [`Q`]; terms
+/// sorted lexicographically, largest first).
+pub fn mul_sparse(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
+    assert_eq!(f.nvars, g.nvars);
+    let nvars = f.nvars;
+    let mut stats = Stats::default();
+    if f.is_empty() || g.is_empty() {
+        return Ok((
+            SparsePoly {
+                nvars,
+                exps: vec![],
+                coeffs: vec![],
+            },
+            stats,
+        ));
+    }
+    let layout = Layout::new(f, g)?;
+    let pf: Vec<u64> = f.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    let pg: Vec<u64> = g.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    let h = mul_core::<0>(
+        &layout,
+        &pf,
+        &pg,
+        &f.coeffs,
+        &g.coeffs,
+        [],
+        [],
+        opts,
+        &mut stats,
+    )?;
+    let t0 = Instant::now();
+    let exps = unpack_exponents(&layout, &h.exps, opts.threads);
+    stats.t_sort += t0.elapsed().as_secs_f64();
+    Ok((
+        SparsePoly {
+            nvars,
+            exps,
+            coeffs: h.coeffs,
+        },
+        stats,
+    ))
+}
+
+/// Product of two sparse polynomials with coefficients modulo an arbitrary `p` (inputs reduced).
+///
+/// The product is computed over the integers, modulo two or three NTT primes at once, and then
+/// reduced modulo `p`: the integer coefficients are below `min(#f, #g) * (p - 1)^2`, which must be
+/// below the product of the primes (about `2^124` for two, `2^186` for three).
+pub fn mul_sparse_mod(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    p: u64,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
+    assert_eq!(f.nvars, g.nvars);
+    assert!(p >= 2);
+    let nvars = f.nvars;
+    let mut stats = Stats::default();
+    if f.is_empty() || g.is_empty() {
+        return Ok((
+            SparsePoly {
+                nvars,
+                exps: vec![],
+                coeffs: vec![],
+            },
+            stats,
+        ));
+    }
+    let layout = Layout::new(f, g)?;
+    let pf: Vec<u64> = f.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    let pg: Vec<u64> = g.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
+    let reduce = |c: &[u64], q: u64| -> Vec<u64> { c.iter().map(|&c| c % q).collect() };
+    let (f1, g1) = (reduce(&f.coeffs, Q), reduce(&g.coeffs, Q));
+    let (f2, g2) = (reduce(&f.coeffs, P2::Q), reduce(&g.coeffs, P2::Q));
+    // Bits of the largest possible integer coefficient (rounded up).
+    let bits = 2.0 * ((p - 1).max(1) as f64).log2() + (f.len().min(g.len()) as f64).log2() + 0.01;
+    let threads = opts.threads.max(1);
+    let (packed, coeffs) = if bits < 123.9 {
+        let h = mul_core::<1>(&layout, &pf, &pg, &f1, &g1, [&f2], [&g2], opts, &mut stats)?;
+        let t0 = Instant::now();
+        let coeffs = crt_reduce(&h.coeffs, [&h.extra[0]], p, threads);
+        stats.t_crt += t0.elapsed().as_secs_f64();
+        (h.exps, coeffs)
+    } else if bits < 185.9 {
+        let (f3, g3) = (reduce(&f.coeffs, P3::Q), reduce(&g.coeffs, P3::Q));
+        let h = mul_core::<2>(
+            &layout,
+            &pf,
+            &pg,
+            &f1,
+            &g1,
+            [&f2, &f3],
+            [&g2, &g3],
+            opts,
+            &mut stats,
+        )?;
+        let t0 = Instant::now();
+        let coeffs = crt_reduce(&h.coeffs, [&h.extra[0], &h.extra[1]], p, threads);
+        stats.t_crt += t0.elapsed().as_secs_f64();
+        (h.exps, coeffs)
+    } else {
+        return Err(Error::CoefficientsTooLarge {
+            bits: bits.ceil() as u32,
+        });
+    };
+    // Coefficients that vanish modulo p are dropped.
+    let t0 = Instant::now();
+    let (packed, coeffs): (Vec<u64>, Vec<u64>) = packed
+        .into_iter()
+        .zip(coeffs)
+        .filter(|(_, c)| *c != 0)
+        .unzip();
+    let exps = unpack_exponents(&layout, &packed, threads);
+    stats.t_sort += t0.elapsed().as_secs_f64();
+    Ok((
+        SparsePoly {
+            nvars,
+            exps,
+            coeffs,
+        },
+        stats,
+    ))
+}
+
+/// Chinese remaindering (Garner's mixed radix form) followed by reduction modulo `p`: for every
+/// term, the integer below the product of the primes with the given residues, modulo `p`.
+fn crt_reduce<const E: usize>(c1: &[u64], extra: [&[u64]; E], p: u64, threads: usize) -> Vec<u64> {
+    let (q1, q2, q3) = (Q, P2::Q, P3::Q);
+    let inv_q1_mod_q2 = P2::inv(q1 % q2);
+    let inv_q1q2_mod_q3 = P3::inv(P3::mul(q1 % q3, q2 % q3));
+    let q1_mod_p = (q1 % p) as u128;
+    let q1q2_mod_p = (q1 as u128 * q2 as u128) % p as u128;
+    let pp = p as u128;
+    let mut out = vec![0u64; c1.len()];
+    let chunk = c1.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        for (t, dst) in out.chunks_mut(chunk).enumerate() {
+            scope.spawn(move || {
+                let lo = t * chunk;
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    let d1 = c1[lo + i];
+                    // x = d1 + q1 d2 + q1 q2 d3 with mixed radix digits d2 < q2, d3 < q3.
+                    let d2 = if E >= 1 {
+                        P2::mul(P2::sub(extra[0][lo + i], d1 % q2), inv_q1_mod_q2)
+                    } else {
+                        0
+                    };
+                    let d3 = if E >= 2 {
+                        let partial = P3::add(d1 % q3, P3::mul(q1 % q3, d2 % q3));
+                        P3::mul(P3::sub(extra[1][lo + i], partial), inv_q1q2_mod_q3)
+                    } else {
+                        0
+                    };
+                    let mut x = d1 as u128 % pp;
+                    x = (x + q1_mod_p * (d2 as u128 % pp)) % pp;
+                    x = (x + (q1q2_mod_p * (d3 as u128 % pp)) % pp) % pp;
+                    *slot = x as u64;
+                }
+            });
+        }
+    });
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::poly::{add_constant, mul_naive, power_of_linear, random_poly};
+    use crate::poly::{
+        add_constant, add_constant_mod, mul_naive, mul_naive_mod, power_of_linear,
+        power_of_linear_mod, random_poly, random_poly_mod,
+    };
 
     #[test]
     fn matches_naive_on_powers() {
@@ -1020,6 +1459,45 @@ mod tests {
         let g = SparsePoly::from_terms(1, (0..=k).map(|i| (vec![i], 1)).collect());
         let (h, _) = mul_sparse(&f, &g, &Options::default()).unwrap();
         assert_eq!(h, mul_naive(&f, &g));
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn arbitrary_modulus() {
+        // 31-bit prime (two NTT primes), 61-bit Mersenne prime and a 64-bit prime (three), and a
+        // composite modulus.
+        for p in [
+            2147483647u64,
+            (1 << 61) - 1,
+            18446744073709551557,
+            1_000_000_007 * 4,
+        ] {
+            let mut rng = SplitMix(p);
+            for (nvars, deg, terms) in [(3, 30, 200), (6, 8, 300), (16, 9, 150)] {
+                let f = random_poly_mod(nvars, deg, terms, &mut rng, p);
+                let g = random_poly_mod(nvars, deg, terms, &mut rng, p);
+                for threads in [1, 3] {
+                    let opts = Options {
+                        threads,
+                        ..Options::default()
+                    };
+                    let (h, _) = mul_sparse_mod(&f, &g, p, &opts).unwrap();
+                    assert_eq!(h, mul_naive_mod(&f, &g, p), "p = {p}");
+                }
+            }
+        }
+        // Structured coefficients and many collisions.
+        let p = (1 << 61) - 1;
+        let f = power_of_linear_mod(4, 6, p);
+        let g = add_constant_mod(&f, 1, p);
+        let (h, _) = mul_sparse_mod(&f, &g, p, &Options::default()).unwrap();
+        assert_eq!(h, mul_naive_mod(&f, &g, p));
+        // Coefficients that vanish modulo p: (x + 1)(x + p - 1) = x^2 + p x + (p - 1).
+        let p = 97;
+        let f = SparsePoly::from_terms_mod(1, vec![(vec![1], 1), (vec![0], 1)], p);
+        let g = SparsePoly::from_terms_mod(1, vec![(vec![1], 1), (vec![0], p - 1)], p);
+        let (h, _) = mul_sparse_mod(&f, &g, p, &Options::default()).unwrap();
+        assert_eq!(h, mul_naive_mod(&f, &g, p));
         assert_eq!(h.len(), 2);
     }
 }

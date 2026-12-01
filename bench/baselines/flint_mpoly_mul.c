@@ -6,7 +6,9 @@
  *                     (the sparse 5-variable benchmark of Monagan and Pearce; NVARS must be 5)
  *   FAMILY = rand   : f, g = TERMS random monomials of total degree <= K
  * Prints one CSV line per algorithm:
- *   family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check
+ *   family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check,modulus
+ * With MODULUS=p in the environment the coefficients are taken modulo the prime p instead of the
+ * NTT prime of crates/sparsemul.
  * With FLINT_DEFAULT_ONLY=1 in the environment only nmod_mpoly_mul (FLINT's own choice) is run.
  * eval_check is h evaluated at a fixed pseudo-random point (to cross-check implementations).
  */
@@ -18,7 +20,9 @@
 #include <string.h>
 #include <time.h>
 
-#define PRIME UWORD(4611615649683210241) /* (2^18 - 1) * 2^46 + 1, same as crates/sparsemul */
+#define DEFAULT_PRIME UWORD(4611615649683210241) /* (2^18 - 1) * 2^46 + 1, same as crates/sparsemul */
+
+static ulong PRIME = DEFAULT_PRIME;
 
 static double now(void)
 {
@@ -72,6 +76,7 @@ int main(int argc, char **argv)
     ulong seed = argc > 5 ? strtoull(argv[5], NULL, 10) : 1;
     slong terms = argc > 6 ? atol(argv[6]) : 10000;
 
+    if (getenv("MODULUS") != NULL) PRIME = strtoull(getenv("MODULUS"), NULL, 10);
     flint_set_num_threads(threads);
 
     nmod_mpoly_ctx_t ctx;
@@ -124,9 +129,9 @@ int main(int argc, char **argv)
         if (a == 2) nmod_mpoly_mul_heap_threaded(h, f, g, ctx);
         double t1 = now();
         ulong ev = nmod_mpoly_evaluate_all_ui(h, pt, ctx);
-        printf("%s,%ld,%ld,%d,%ld,%ld,%ld,%s,%.4f,%lu\n", family, (long) nvars, (long) k, threads,
+        printf("%s,%ld,%ld,%d,%ld,%ld,%ld,%s,%.4f,%lu,%lu\n", family, (long) nvars, (long) k, threads,
                (long) nmod_mpoly_length(f, ctx), (long) nmod_mpoly_length(g, ctx),
-               (long) nmod_mpoly_length(h, ctx), names[a], t1 - t0, (unsigned long) ev);
+               (long) nmod_mpoly_length(h, ctx), names[a], t1 - t0, (unsigned long) ev, (unsigned long) PRIME);
         fflush(stdout);
     }
     return 0;

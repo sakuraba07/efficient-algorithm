@@ -1,9 +1,14 @@
 //! Benchmark driver. Prints CSV lines compatible with `bench/baselines/flint_mpoly_mul.c`:
-//! `family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check`
+//! `family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check,modulus`
 //! followed by a `#` comment line with the per-phase breakdown.
+//!
+//! With `MODULUS=p` in the environment the coefficients are taken modulo the prime `p` instead of
+//! the built-in NTT prime (algorithm name `sparsemul_mod`).
 use sparsemul::field::Q;
-use sparsemul::mul::{Options, mul_sparse};
-use sparsemul::poly::{SplitMix, add_constant, pearce, power_of_linear, random_poly};
+use sparsemul::mul::{Options, mul_sparse, mul_sparse_mod};
+use sparsemul::poly::{
+    SplitMix, add_constant_mod, pearce_mod, power_of_linear_mod, random_poly_mod,
+};
 use std::time::Instant;
 
 fn main() {
@@ -25,21 +30,22 @@ fn main() {
     let repeats: usize = args.get(8).map_or(1, |s| s.parse().unwrap());
     let cap: f64 = args.get(9).map_or(2.4, |s| s.parse().unwrap());
 
+    let modulus: u64 = std::env::var("MODULUS").map_or(Q, |s| s.parse().unwrap());
     let (f, g) = if family == "pow" {
-        let f = power_of_linear(nvars, k);
-        let g = add_constant(&f, 1);
+        let f = power_of_linear_mod(nvars, k, modulus);
+        let g = add_constant_mod(&f, 1, modulus);
         (f, g)
     } else if family == "pearce" {
         assert_eq!(nvars, 5, "pearce needs NVARS = 5");
-        pearce(k)
+        pearce_mod(k, modulus)
     } else {
         let mut rng = SplitMix(seed);
-        let f = random_poly(nvars, k, terms, &mut rng);
-        let g = random_poly(nvars, k, terms, &mut rng);
+        let f = random_poly_mod(nvars, k, terms, &mut rng, modulus);
+        let g = random_poly_mod(nvars, k, terms, &mut rng, modulus);
         (f, g)
     };
     let mut s = SplitMix(12345);
-    let point: Vec<u64> = (0..nvars).map(|_| s.next() % Q).collect();
+    let point: Vec<u64> = (0..nvars).map(|_| s.next() % modulus).collect();
 
     for rep in 0..repeats {
         let opts = Options {
@@ -50,14 +56,23 @@ fn main() {
             ..Options::default()
         };
         let t0 = Instant::now();
-        let (h, st) = mul_sparse(&f, &g, &opts).expect("multiplication failed");
+        let (h, st) = if modulus == Q {
+            mul_sparse(&f, &g, &opts).expect("multiplication failed")
+        } else {
+            mul_sparse_mod(&f, &g, modulus, &opts).expect("multiplication failed")
+        };
         let secs = t0.elapsed().as_secs_f64();
         println!(
-            "{family},{nvars},{k},{threads},{},{},{},sparsemul,{secs:.4},{}",
+            "{family},{nvars},{k},{threads},{},{},{},{},{secs:.4},{},{modulus}",
             f.len(),
             g.len(),
             h.len(),
-            h.evaluate(&point)
+            if modulus == Q {
+                "sparsemul"
+            } else {
+                "sparsemul_mod"
+            },
+            h.evaluate_mod(&point, modulus)
         );
         let rounds: Vec<String> = st
             .rounds
@@ -70,10 +85,12 @@ fn main() {
             })
             .collect();
         println!(
-            "# scale {:.3} tables {:.3} fill {:.3} fwd {:.3} pointwise {:.3} inv {:.3} subtract {:.3} \
+            "# scale {:.3} tables {:.3} extra {:.3} crt {:.3} fill {:.3} fwd {:.3} pointwise {:.3} inv {:.3} subtract {:.3} \
              scan {:.3} peel {:.3} sort {:.3} verify {:.3} | rounds {}",
             st.t_scale,
             st.t_tables,
+            st.t_extra,
+            st.t_crt,
             st.t_fill,
             st.t_forward,
             st.t_pointwise,

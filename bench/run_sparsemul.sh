@@ -78,17 +78,38 @@ INSTANCES=(
   "rand 8 12 20000"
   "rand 8 40 3000"  # almost no collisions
 )
-if [ -n "${ONLY:-}" ]; then INSTANCES=("$ONLY"); fi
-echo "family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check" > "$OUT.csv"
-for inst in "${INSTANCES[@]}"; do
-  read -r family nvars k terms <<< "$inst"
-  terms=${terms:-10000}
+# Instances repeated with coefficients modulo other primes (the product is then computed modulo
+# two or three NTT primes at once): MODULUS FAMILY NVARS K [TERMS].
+MOD_INSTANCES=(
+  "2305843009213693951 pow 6 14"   # 2^61 - 1: three NTT primes
+  "2305843009213693951 pow 8 10"
+  "2305843009213693951 pow 10 8"
+  "2305843009213693951 pow 12 6"
+  "2305843009213693951 pow 4 30"
+  "2305843009213693951 pearce 5 12"
+  "2305843009213693951 rand 8 12 20000"
+  "2147483647 pow 8 10"            # 2^31 - 1: two NTT primes
+  "2147483647 pow 12 6"
+)
+NTT_PRIME=4611615649683210241
+if [ -n "${ONLY:-}" ]; then INSTANCES=("$ONLY"); MOD_INSTANCES=("2305843009213693951 $ONLY"); fi
+echo "family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check,modulus" > "$OUT.csv"
+run_instance() {
+  local modulus=$1 family=$2 nvars=$3 k=$4 terms=${5:-10000}
   for t in $THREADS; do
     for _ in $(seq "$REPS"); do
       if [ "$HAVE_FLINT" = 1 ]; then
-        FLINT_DEFAULT_ONLY=1 ./target/flint_mpoly_mul "$family" "$nvars" "$k" "$t" 1 "$terms" | tee -a "$OUT.csv"
+        MODULUS=$modulus FLINT_DEFAULT_ONLY=1 ./target/flint_mpoly_mul "$family" "$nvars" "$k" "$t" 1 "$terms" | tee -a "$OUT.csv"
       fi
-      ./target/release/sparsemul_bench "$family" "$nvars" "$k" "$t" 1 "$terms" | grep -v '^#' | tee -a "$OUT.csv"
+      MODULUS=$modulus ./target/release/sparsemul_bench "$family" "$nvars" "$k" "$t" 1 "$terms" | grep -v '^#' | tee -a "$OUT.csv"
     done
   done
+}
+for inst in "${INSTANCES[@]}"; do
+  # shellcheck disable=SC2086
+  run_instance "$NTT_PRIME" $inst
+done
+for inst in "${MOD_INSTANCES[@]}"; do
+  # shellcheck disable=SC2086
+  run_instance $inst
 done
