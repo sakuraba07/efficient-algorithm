@@ -14,9 +14,7 @@
 //! recovered by Chinese remaindering before the reduction modulo `p`.
 #![allow(clippy::needless_range_loop)]
 use crate::classical::{ModRing, NttRing, estimate_terms, mul_classical};
-use crate::field::{
-    MONT_R, P1, P2, P3, Prime, Q, add, batch_inv, batch_inv_mont, mont, mul, sub, to_mont,
-};
+use crate::field::{MONT_R, P1, P2, P3, Prime, Q, add, batch_inv, batch_inv_mont, mont, mul, sub};
 use crate::ntt::{Tables, reduce_2q_in};
 use crate::poly::{SparsePoly, SplitMix};
 use std::time::Instant;
@@ -112,20 +110,38 @@ pub enum Error {
 
 /// Packing of the exponent vectors of the product into one integer below `Q`. Variable 0 is the
 /// most significant, so the integer order of packed exponents is the lexicographic order, and
-/// packing is additive (no carries between variables, because every field has room for the
+/// packing is additive (no carries between variables, because every variable has room for the
 /// largest exponent of the product).
 ///
-/// Bit fields are used when they fit (decoding is shifts and masks); otherwise a mixed radix
-/// representation with radix `bound + 1` per variable, which is as tight as possible.
+/// The integer is a sequence of bit fields ("groups") of at most `group_bits` bits. A group holds
+/// either several consecutive variables in mixed radix (radix `bound + 1` each), or a slice of
+/// the bits of one variable that is too wide for a single group. Every map that is additive or
+/// multiplicative in the exponents (the hash, the value of a monomial at a point) is then one
+/// table lookup per group instead of one operation per variable.
 struct Layout {
     bounds: Vec<u64>,
-    bitfield: bool,
-    shifts: Vec<u32>,
-    masks: Vec<u64>,
-    /// Place values of the mixed radix representation.
-    mults: Vec<u64>,
+    groups: Vec<Group>,
+    /// Total length of the lookup tables of all groups.
+    table_len: usize,
     /// Packed exponents are below this value.
     limit: u64,
+}
+
+struct Group {
+    shift: u32,
+    mask: u64,
+    /// Values of the field are below this for valid exponents.
+    size: u64,
+    /// Offset of the group's lookup table.
+    off: usize,
+    kind: GroupKind,
+}
+
+enum GroupKind {
+    /// Variables `first..first + count` in mixed radix, the first one most significant.
+    Vars { first: usize, count: usize },
+    /// Bits `off..` of the exponent of one variable.
+    Slice { var: usize, off: u32 },
 }
 
 impl Layout {
@@ -136,98 +152,199 @@ impl Layout {
             .zip(g.max_degrees())
             .map(|(a, b)| *a as u64 + b as u64)
             .collect();
-        let nvars = bounds.len();
-        let widths: Vec<u32> = bounds.iter().map(|b| 64 - b.leading_zeros()).collect();
-        let bits: u32 = widths.iter().sum();
-        let mut shifts = vec![0u32; nvars];
-        let mut masks = vec![0u64; nvars];
-        let mut mults = vec![1u64; nvars];
-        let mut limit = 1u128;
-        let bitfield = bits <= 61;
-        let mut acc = 0u32;
-        for j in (0..nvars).rev() {
-            if bitfield {
-                shifts[j] = acc;
-                masks[j] = if widths[j] == 0 {
-                    0
-                } else {
-                    (1u64 << widths[j]) - 1
-                };
-                acc += widths[j];
-            } else {
-                if limit >= Q as u128 {
-                    return Err(Error::ExponentsTooWide { bits });
-                }
-                mults[j] = limit as u64;
-                limit *= bounds[j] as u128 + 1;
+        // Small groups keep the tables in the first-level cache; larger ones waste fewer bits.
+        let mut bits = 0;
+        for group_bits in [11u32, 13, 16] {
+            let (kinds, total) = Self::grouping(&bounds, group_bits);
+            bits = total;
+            if total <= 61 {
+                return Ok(Self::with_groups(bounds, kinds));
             }
         }
-        if bitfield {
-            limit = 1u128 << bits;
-        } else if limit >= Q as u128 {
-            return Err(Error::ExponentsTooWide { bits });
+        Err(Error::ExponentsTooWide { bits })
+    }
+
+    /// Greedy grouping of the variables; returns the groups (kind and width in bits, most
+    /// significant first) and the total width.
+    fn grouping(bounds: &[u64], group_bits: u32) -> (Vec<(GroupKind, u32, u64)>, u32) {
+        let width = |size: u64| 64 - (size - 1).leading_zeros();
+        let mut out: Vec<(GroupKind, u32, u64)> = Vec::new();
+        // The open group: first variable, number of variables, product of the radices.
+        let mut open: Option<(usize, usize, u64)> = None;
+        let close = |open: &mut Option<(usize, usize, u64)>, out: &mut Vec<_>| {
+            if let Some((first, count, size)) = open.take() {
+                out.push((GroupKind::Vars { first, count }, width(size), size));
+            }
+        };
+        for (j, &bound) in bounds.iter().enumerate() {
+            let radix = bound + 1;
+            if radix > 1 << group_bits {
+                close(&mut open, &mut out);
+                let w = 64 - bound.leading_zeros();
+                let mut off = w;
+                while off > 0 {
+                    let b = if off % group_bits == 0 {
+                        group_bits
+                    } else {
+                        off % group_bits
+                    };
+                    off -= b;
+                    out.push((GroupKind::Slice { var: j, off }, b, 1 << b));
+                }
+                continue;
+            }
+            match &mut open {
+                Some((_, count, size)) if *size * radix <= 1 << group_bits => {
+                    *count += 1;
+                    *size *= radix;
+                }
+                _ => {
+                    close(&mut open, &mut out);
+                    open = Some((j, 1, radix));
+                }
+            }
         }
-        Ok(Layout {
+        close(&mut open, &mut out);
+        let total = out.iter().map(|g| g.1).sum();
+        (out, total)
+    }
+
+    fn with_groups(bounds: Vec<u64>, kinds: Vec<(GroupKind, u32, u64)>) -> Self {
+        let total: u32 = kinds.iter().map(|g| g.1).sum();
+        let mut shift = total;
+        let mut off = 0usize;
+        let groups = kinds
+            .into_iter()
+            .map(|(kind, bits, size)| {
+                shift -= bits;
+                let group = Group {
+                    shift,
+                    mask: (1u64 << bits) - 1,
+                    size,
+                    off,
+                    kind,
+                };
+                off += 1 << bits;
+                group
+            })
+            .collect();
+        Layout {
             bounds,
-            bitfield,
-            shifts,
-            masks,
-            mults,
-            limit: limit as u64,
-        })
+            groups,
+            table_len: off,
+            limit: 1 << total,
+        }
     }
 
     #[inline(always)]
     fn pack(&self, e: &[u32]) -> u64 {
         let mut p = 0u64;
-        if self.bitfield {
-            for (ej, s) in e.iter().zip(&self.shifts) {
-                p |= (*ej as u64) << s;
-            }
-        } else {
-            for (ej, m) in e.iter().zip(&self.mults) {
-                p += *ej as u64 * m;
-            }
+        for g in &self.groups {
+            let v = match g.kind {
+                GroupKind::Vars { first, count } => {
+                    (first..first + count).fold(0u64, |v, j| v * (self.bounds[j] + 1) + e[j] as u64)
+                }
+                GroupKind::Slice { var, off } => (e[var] as u64 >> off) & g.mask,
+            };
+            p |= v << g.shift;
         }
         p
     }
 
-    /// Calls `visit(j, e_j)` for every variable.
+    /// Writes the exponent vector of a packed exponent to `out`.
     #[inline(always)]
-    fn for_each_field(&self, p: u64, mut visit: impl FnMut(usize, u64)) {
-        if self.bitfield {
-            for j in 0..self.bounds.len() {
-                visit(j, (p >> self.shifts[j]) & self.masks[j]);
-            }
-        } else {
-            let mut rem = p;
-            for (j, m) in self.mults.iter().enumerate() {
-                let ej = rem / m;
-                rem -= ej * m;
-                visit(j, ej);
+    fn unpack(&self, p: u64, out: &mut [u32]) {
+        out.fill(0);
+        for g in &self.groups {
+            let v = (p >> g.shift) & g.mask;
+            match g.kind {
+                GroupKind::Vars { first, count } => {
+                    let mut rem = v as u32;
+                    for j in (first..first + count).rev() {
+                        let radix = self.bounds[j] as u32 + 1;
+                        out[j] = rem % radix;
+                        rem /= radix;
+                    }
+                }
+                GroupKind::Slice { var, off } => out[var] |= (v as u32) << off,
             }
         }
     }
 
-    /// Hash of a packed exponent, or `None` if it is not a possible exponent of the product.
+    /// Lookup tables of a map from exponent vectors that is a product (by `combine`) of
+    /// per-variable factors `elem(j, e_j)`, themselves multiplicative in `e_j`.
+    fn tables<T: Copy>(
+        &self,
+        one: T,
+        elem: impl Fn(usize, u64) -> T,
+        combine: impl Fn(T, T) -> T,
+    ) -> Vec<T> {
+        let mut out = vec![one; self.table_len];
+        for g in &self.groups {
+            for v in 0..g.size {
+                out[g.off + v as usize] = match g.kind {
+                    GroupKind::Vars { first, count } => {
+                        let mut rem = v;
+                        let mut acc = one;
+                        for j in (first..first + count).rev() {
+                            let radix = self.bounds[j] + 1;
+                            acc = combine(acc, elem(j, rem % radix));
+                            rem /= radix;
+                        }
+                        acc
+                    }
+                    GroupKind::Slice { var, off } => elem(var, v << off),
+                };
+            }
+        }
+        out
+    }
+
+    /// Tables of the hash `e -> sum_j r_j e_j` (modulo a power of two, applied by the caller).
+    fn hash_tables(&self, r: &[u64]) -> Vec<u64> {
+        self.tables(0u64, |j, e| r[j].wrapping_mul(e), |a, b| a.wrapping_add(b))
+    }
+
+    /// Tables of the value of a monomial at `point`, in Montgomery form.
+    fn power_tables<P: Prime>(&self, point: &[u64]) -> Vec<u64> {
+        self.tables(
+            P::to_mont(1),
+            |j, e| P::to_mont(P::pow(point[j], e)),
+            P::mont,
+        )
+    }
+
+    /// `c` times the value of the monomial `p`, for tables from [`Layout::power_tables`].
     #[inline(always)]
-    fn hash_checked(&self, p: u64, r: &[u64], mask: u64) -> Option<u64> {
+    fn scale<P: Prime>(&self, p: u64, c: u64, tables: &[u64]) -> u64 {
+        self.groups.iter().fold(c, |acc, g| {
+            P::mont(acc, tables[g.off + ((p >> g.shift) & g.mask) as usize])
+        })
+    }
+
+    /// Hash of a packed exponent, or `None` if it is not a possible exponent of the product.
+    /// `tables` comes from [`Layout::hash_tables`].
+    #[inline(always)]
+    fn hash_checked(&self, p: u64, tables: &[u64], mask: u64) -> Option<u64> {
         if p >= self.limit {
             return None;
         }
         let mut h = 0u64;
         let mut ok = true;
-        self.for_each_field(p, |j, ej| {
-            ok &= ej <= self.bounds[j];
-            h = h.wrapping_add(ej.wrapping_mul(r[j]));
-        });
+        for g in &self.groups {
+            let v = (p >> g.shift) & g.mask;
+            ok &= v < g.size;
+            h = h.wrapping_add(tables[g.off + v as usize]);
+        }
         if ok { Some(h & mask) } else { None }
     }
 
     #[inline(always)]
-    fn hash(&self, p: u64, r: &[u64], mask: u64) -> u64 {
+    fn hash(&self, p: u64, tables: &[u64], mask: u64) -> u64 {
         let mut h = 0u64;
-        self.for_each_field(p, |j, ej| h = h.wrapping_add(ej.wrapping_mul(r[j])));
+        for g in &self.groups {
+            h = h.wrapping_add(tables[g.off + ((p >> g.shift) & g.mask) as usize]);
+        }
         h & mask
     }
 }
@@ -820,20 +937,7 @@ fn eval_packed<P: Prime>(
     if packed.is_empty() {
         return 0;
     }
-    // Powers in Montgomery form: one Montgomery product per use.
-    let tables: Vec<Vec<u64>> = point
-        .iter()
-        .zip(&layout.bounds)
-        .map(|(&x, &bound)| {
-            let mut t = Vec::with_capacity(bound as usize + 1);
-            let mut acc = P::to_mont(1);
-            for _ in 0..=bound {
-                t.push(acc);
-                acc = P::mul(acc, x);
-            }
-            t
-        })
-        .collect();
+    let tables = layout.power_tables::<P>(point);
     let tables = &tables;
     let chunk = packed.len().div_ceil(threads.max(1));
     let partial: Vec<u64> = std::thread::scope(|scope| {
@@ -844,13 +948,7 @@ fn eval_packed<P: Prime>(
                 scope.spawn(move || {
                     let mut total = 0u64;
                     for (&p, &c) in packed.iter().zip(coeffs) {
-                        let mut term = c;
-                        layout.for_each_field(p, |j, ej| {
-                            if ej != 0 {
-                                term = P::mont(term, tables[j][ej as usize]);
-                            }
-                        });
-                        total = P::add(total, term);
+                        total = P::add(total, layout.scale::<P>(p, c, tables));
                     }
                     total
                 })
@@ -914,35 +1012,12 @@ fn mul_core<const E: usize>(
     // average exponent).
     let t0 = Instant::now();
     let rhos: Vec<u64> = (0..nvars).map(|_| 1 + rng.next() % (Q - 1)).collect();
-    // Powers in Montgomery form: one Montgomery product per use.
-    let power_tables = |xs: &[u64]| -> Vec<Vec<u64>> {
-        xs.iter()
-            .zip(&layout.bounds)
-            .map(|(&x, &bound)| {
-                let mut t = Vec::with_capacity(bound as usize + 1);
-                let mut acc = to_mont(1);
-                for _ in 0..=bound {
-                    t.push(acc);
-                    acc = mul(acc, x);
-                }
-                t
-            })
-            .collect()
-    };
-    let scale = power_tables(&rhos);
+    let scale = layout.power_tables::<P1>(&rhos);
     let scaled = |packed: &[u64], coeffs: &[u64]| -> Vec<u64> {
         packed
             .iter()
             .zip(coeffs)
-            .map(|(&p, &c)| {
-                let mut c = c;
-                layout.for_each_field(p, |j, ej| {
-                    if ej != 0 {
-                        c = mont(c, scale[j][ej as usize]);
-                    }
-                });
-                c
-            })
+            .map(|(&p, &c)| layout.scale::<P1>(p, c, &scale))
             .collect()
     };
     let (sf, sg) = (scaled(pf, cf), scaled(pg, cg));
@@ -981,6 +1056,7 @@ fn mul_core<const E: usize>(
         stats.t_tables += t0.elapsed().as_secs_f64();
 
         let r: Vec<u64> = (0..nvars).map(|_| rng.next()).collect();
+        let r = layout.hash_tables(&r);
         let built = product_table(&input, layout, r, log_n, &ntt, threads, probing, stats);
         let mut table = match built {
             Ok(table) => table,
@@ -1111,7 +1187,7 @@ fn mul_core<const E: usize>(
     let t0 = Instant::now();
     let mut inv_rhos = rhos.clone();
     batch_inv(&mut inv_rhos);
-    let inv_scale = power_tables(&inv_rhos);
+    let inv_scale = layout.power_tables::<P1>(&inv_rhos);
     let inv_scale = &inv_scale;
     let sorted = parallel_sort(known, threads);
     type Piece<const E: usize> = (Vec<u64>, Vec<u64>, [Vec<u64>; E]);
@@ -1138,11 +1214,7 @@ fn mul_core<const E: usize>(
                         if c == 0 && x.iter().all(|v| *v == 0) {
                             continue;
                         }
-                        layout.for_each_field(p, |j, ej| {
-                            if ej != 0 {
-                                c = mont(c, inv_scale[j][ej as usize]);
-                            }
-                        });
+                        c = layout.scale::<P1>(p, c, inv_scale);
                         exps.push(p);
                         coeffs.push(c);
                         for k in 0..E {
@@ -1203,7 +1275,7 @@ fn unpack_exponents(layout: &Layout, packed: &[u64], threads: usize) -> Vec<u32>
         for (dst, src) in exps.chunks_mut(chunk * nvars).zip(packed.chunks(chunk)) {
             scope.spawn(move || {
                 for (out, &p) in dst.chunks_exact_mut(nvars).zip(src) {
-                    layout.for_each_field(p, |j, ej| out[j] = ej as u32);
+                    layout.unpack(p, out);
                 }
             });
         }
@@ -1507,6 +1579,44 @@ mod tests {
         add_constant, add_constant_mod, mul_naive, mul_naive_mod, power_of_linear,
         power_of_linear_mod, random_poly, random_poly_mod,
     };
+
+    #[test]
+    fn layout_is_additive_and_ordered() {
+        let mut rng = SplitMix(11);
+        for degs in [
+            vec![8u32; 16],
+            vec![3, 0, 70000, 5, 5, 5, 1],
+            vec![1 << 20, 1 << 20],
+            vec![2000, 2047, 2048, 1],
+        ] {
+            let nvars = degs.len();
+            let top = SparsePoly::from_terms(nvars, vec![(degs.clone(), 1)]);
+            let layout = Layout::new(&top, &top).unwrap();
+            let r: Vec<u64> = (0..nvars).map(|_| rng.next()).collect();
+            let tables = layout.hash_tables(&r);
+            let mut draw = |rng: &mut SplitMix| -> Vec<u32> {
+                degs.iter()
+                    .map(|&d| (rng.next() % (d as u64 + 1)) as u32)
+                    .collect()
+            };
+            for _ in 0..200 {
+                let (a, b) = (draw(&mut rng), draw(&mut rng));
+                let sum: Vec<u32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+                let (pa, pb, ps) = (layout.pack(&a), layout.pack(&b), layout.pack(&sum));
+                assert_eq!(pa + pb, ps);
+                assert_eq!(a.cmp(&b), pa.cmp(&pb));
+                let mut back = vec![0u32; nvars];
+                layout.unpack(ps, &mut back);
+                assert_eq!(back, sum);
+                let direct = sum
+                    .iter()
+                    .zip(&r)
+                    .fold(0u64, |h, (e, r)| h.wrapping_add(r.wrapping_mul(*e as u64)));
+                assert_eq!(layout.hash(ps, &tables, u64::MAX), direct);
+                assert_eq!(layout.hash_checked(ps, &tables, u64::MAX), Some(direct));
+            }
+        }
+    }
 
     #[test]
     fn matches_naive_on_powers() {
