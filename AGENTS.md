@@ -45,7 +45,7 @@ nix develop -c gh run list       # CI の結果確認（gh は devShell の中�
 
 ## 環境の制約と落とし穴
 
-- 開発用の VM（aarch64-linux）はメモリ 7 GB、4 コア。Mathlib のフルビルドや大きな外部証明の再検証はしない。キャッシュの取得を前提にする。
+- 開発用の VM（aarch64-linux）はメモリ 15 GB、6 コア（2026-12-01 時点。以前は 7 GB、4 コア）。Mathlib のフルビルドや大きな外部証明の再検証はしない。キャッシュの取得を前提にする。
 - ツールは `flake.nix` の devShell で管理する。システムに直接インストールされている前提にしない。新しいツールが必要なら `flake.nix` に追加する。
 - CI は GitHub Actions の標準ランナー（公開リポジトリ：4 vCPU、16 GB）。
 

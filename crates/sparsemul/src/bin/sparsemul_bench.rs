@@ -59,7 +59,7 @@ fn main() {
             threshold: if algo == "classical" {
                 f64::INFINITY
             } else {
-                40.0
+                Options::default().threshold
             },
             ..Options::default()
         };
