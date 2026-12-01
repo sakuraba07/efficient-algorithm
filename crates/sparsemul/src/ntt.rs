@@ -1,0 +1,290 @@
+//! Cyclic number-theoretic transform of power-of-two length modulo [`Q`].
+//!
+//! The forward transform leaves the values in a permuted (evaluation-tree) order and the inverse
+//! transform expects that order, so no bit-reversal pass is needed for convolutions. Each block of
+//! the evaluation tree uses a single twiddle factor, and the recursion is depth-first so that small
+//! blocks stay in cache. Values are kept lazily reduced (Harvey's butterflies).
+use crate::field::{Q, inv, mul, mul_shoup, pow, root_of_unity, shoup};
+
+const TWO_Q: u64 = 2 * Q;
+/// Blocks up to this length are transformed layer by layer.
+const BASE_LEN: usize = 1 << 12;
+/// Blocks up to this length are not split across threads.
+const PAR_MIN_LEN: usize = 1 << 15;
+
+/// Twiddle tables valid for every transform length up to `2^log_max`.
+pub struct Tables {
+    log_max: u32,
+    /// `fwd[m + i]` (for `m = 2^d`, `i < m`) is the twiddle of node `i` at depth `d`.
+    fwd: Vec<(u64, u64)>,
+    inv: Vec<(u64, u64)>,
+}
+
+impl Tables {
+    pub fn new(log_max: u32, threads: usize) -> Self {
+        let log_max = log_max.max(1);
+        let n = 1usize << log_max;
+        let mut fwd = vec![(1u64, shoup(1)); n];
+        let mut inv_t = vec![(1u64, shoup(1)); n];
+        // Node (d, i) uses w_{2m}^{bitrev_d(i)} with m = 2^d, where w_{2m} is a primitive 2m-th root.
+        let mut fwd_rest = &mut fwd[2..];
+        let mut inv_rest = &mut inv_t[2..];
+        for d in 1..log_max {
+            let m = 1usize << d;
+            let (fwd_level, fr) = fwd_rest.split_at_mut(m);
+            let (inv_level, ir) = inv_rest.split_at_mut(m);
+            fwd_rest = fr;
+            inv_rest = ir;
+            let w = root_of_unity(d + 1);
+            fill_level(fwd_level, w, d, threads);
+            fill_level(inv_level, inv(w), d, threads);
+        }
+        Tables {
+            log_max,
+            fwd,
+            inv: inv_t,
+        }
+    }
+
+    pub fn log_max(&self) -> u32 {
+        self.log_max
+    }
+
+    /// Forward transform in place. Input below `Q` (or `2Q`); output below `4Q`, permuted order.
+    pub fn forward(&self, a: &mut [u64]) {
+        assert!(a.len().is_power_of_two() && a.len() <= 1 << self.log_max);
+        self.fwd_rec(a, 1);
+    }
+
+    /// Forward transform using up to `threads` threads.
+    pub fn forward_par(&self, a: &mut [u64], threads: usize) {
+        assert!(a.len().is_power_of_two() && a.len() <= 1 << self.log_max);
+        self.fwd_par(a, 1, threads);
+    }
+
+    fn fwd_par(&self, a: &mut [u64], node: usize, threads: usize) {
+        let n = a.len();
+        if threads <= 1 || n <= PAR_MIN_LEN {
+            return self.fwd_rec(a, node);
+        }
+        fwd_block(a, self.fwd[node]);
+        let (lo, hi) = a.split_at_mut(n / 2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.fwd_par(lo, 2 * node, threads / 2));
+            self.fwd_par(hi, 2 * node + 1, threads - threads / 2);
+        });
+    }
+
+    /// Inverse transform using up to `threads` threads (see [`Tables::inverse`]).
+    pub fn inverse_par(&self, a: &mut [u64], extra: u64, threads: usize) {
+        assert!(a.len().is_power_of_two() && a.len() <= 1 << self.log_max);
+        self.inv_par(a, 1, threads);
+        let scale = mul(inv(a.len() as u64 % Q), extra);
+        let scale_shoup = shoup(scale);
+        let chunk = a.len().div_ceil(threads.max(1));
+        std::thread::scope(|scope| {
+            for part in a.chunks_mut(chunk) {
+                scope.spawn(move || {
+                    for x in part.iter_mut() {
+                        let v = mul_shoup(*x, scale, scale_shoup);
+                        *x = if v >= Q { v - Q } else { v };
+                    }
+                });
+            }
+        });
+    }
+
+    fn inv_par(&self, a: &mut [u64], node: usize, threads: usize) {
+        let n = a.len();
+        if threads <= 1 || n <= PAR_MIN_LEN {
+            return self.inv_rec(a, node);
+        }
+        let (lo, hi) = a.split_at_mut(n / 2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.inv_par(lo, 2 * node, threads / 2));
+            self.inv_par(hi, 2 * node + 1, threads - threads / 2);
+        });
+        inv_block(a, self.inv[node]);
+    }
+
+    fn fwd_rec(&self, a: &mut [u64], node: usize) {
+        let n = a.len();
+        if n <= BASE_LEN {
+            let mut len = n;
+            let mut first = node;
+            while len >= 2 {
+                for (b, block) in a.chunks_exact_mut(len).enumerate() {
+                    fwd_block(block, self.fwd[first + b]);
+                }
+                len /= 2;
+                first *= 2;
+            }
+            return;
+        }
+        fwd_block(a, self.fwd[node]);
+        let (lo, hi) = a.split_at_mut(n / 2);
+        self.fwd_rec(lo, 2 * node);
+        self.fwd_rec(hi, 2 * node + 1);
+    }
+
+    /// Inverse transform in place, including the division by the length. Input below `2Q` in the
+    /// permuted order; output fully reduced in natural order. `extra` is multiplied into every
+    /// output (use it to absorb Montgomery factors).
+    pub fn inverse(&self, a: &mut [u64], extra: u64) {
+        self.inverse_par(a, extra, 1);
+    }
+
+    fn inv_rec(&self, a: &mut [u64], node: usize) {
+        let n = a.len();
+        if n <= BASE_LEN {
+            let mut len = 2;
+            // Deepest level first: its first node index is node * n / 2.
+            let mut first = node * (n / 2);
+            while len <= n {
+                for (b, block) in a.chunks_exact_mut(len).enumerate() {
+                    inv_block(block, self.inv[first + b]);
+                }
+                len *= 2;
+                first /= 2;
+            }
+            return;
+        }
+        let (lo, hi) = a.split_at_mut(n / 2);
+        self.inv_rec(lo, 2 * node);
+        self.inv_rec(hi, 2 * node + 1);
+        inv_block(a, self.inv[node]);
+    }
+}
+
+/// Fills one level of a twiddle table: entry `i` is `w^{bitrev_d(i)}` with its Shoup constant.
+fn fill_level(level: &mut [(u64, u64)], w: u64, d: u32, threads: usize) {
+    let m = level.len();
+    let threads = if m < 1 << 14 { 1 } else { threads.max(1) };
+    let chunk = m.div_ceil(threads);
+    // Powers of w in natural order, then permuted.
+    let mut pw = vec![1u64; m];
+    std::thread::scope(|scope| {
+        for (k, part) in pw.chunks_mut(chunk).enumerate() {
+            scope.spawn(move || {
+                let mut acc = pow(w, (k * chunk) as u64);
+                for x in part.iter_mut() {
+                    *x = acc;
+                    acc = mul(acc, w);
+                }
+            });
+        }
+    });
+    let pw = &pw;
+    std::thread::scope(|scope| {
+        for (k, part) in level.chunks_mut(chunk).enumerate() {
+            scope.spawn(move || {
+                for (off, slot) in part.iter_mut().enumerate() {
+                    let i = (k * chunk + off) as u64;
+                    let v = pw[(i.reverse_bits() >> (64 - d)) as usize];
+                    *slot = (v, shoup(v));
+                }
+            });
+        }
+    });
+}
+
+/// `(x, y) -> (x + w y, x - w y)`; inputs below `4Q`, outputs below `4Q`.
+#[inline(always)]
+fn fwd_block(block: &mut [u64], (w, ws): (u64, u64)) {
+    let (lo, hi) = block.split_at_mut(block.len() / 2);
+    if w == 1 {
+        for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+            let u = if *x >= TWO_Q { *x - TWO_Q } else { *x };
+            let t = if *y >= TWO_Q { *y - TWO_Q } else { *y };
+            *x = u + t;
+            *y = u + TWO_Q - t;
+        }
+        return;
+    }
+    for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+        let u = if *x >= TWO_Q { *x - TWO_Q } else { *x };
+        let t = mul_shoup(*y, w, ws);
+        *x = u + t;
+        *y = u + TWO_Q - t;
+    }
+}
+
+/// `(x, y) -> (x + y, (x - y) w)`; inputs below `2Q`, outputs below `2Q`.
+#[inline(always)]
+fn inv_block(block: &mut [u64], (w, ws): (u64, u64)) {
+    let (lo, hi) = block.split_at_mut(block.len() / 2);
+    for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+        let u = *x;
+        let v = *y;
+        let s = u + v;
+        *x = if s >= TWO_Q { s - TWO_Q } else { s };
+        *y = mul_shoup(u + TWO_Q - v, w, ws);
+    }
+}
+
+/// Reduces lazily reduced values (below `4Q`) to below `2Q`.
+#[inline(always)]
+pub fn reduce_2q(x: u64) -> u64 {
+    if x >= TWO_Q { x - TWO_Q } else { x }
+}
+
+/// Reference cyclic convolution in quadratic time (for tests).
+pub fn cyclic_convolution_naive(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let n = a.len();
+    let mut c = vec![0u64; n];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            let k = (i + j) % n;
+            c[k] = crate::field::add(c[k], mul(x, y));
+        }
+    }
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::mont;
+
+    #[test]
+    fn convolution_matches_naive() {
+        for log_n in [1u32, 2, 5, 10, 13, 17] {
+            let n = 1usize << log_n;
+            let tables = Tables::new(log_n.max(3), 2);
+            let mut s = 42u64 + log_n as u64;
+            let mut rnd = || {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 2) % Q
+            };
+            let a: Vec<u64> = (0..n).map(|_| rnd()).collect();
+            let b: Vec<u64> = (0..n).map(|_| rnd()).collect();
+            let expect = if n <= 1 << 10 {
+                Some(cyclic_convolution_naive(&a, &b))
+            } else {
+                None
+            };
+            let (mut fa, mut fb) = (a.clone(), b.clone());
+            tables.forward(&mut fa);
+            tables.forward_par(&mut fb, 3);
+            let mut c: Vec<u64> = fa
+                .iter()
+                .zip(&fb)
+                .map(|(x, y)| mont(reduce_2q(*x), reduce_2q(*y)))
+                .collect();
+            tables.inverse_par(&mut c, crate::field::pow(2, 64), 1 + (log_n as usize % 3));
+            if let Some(e) = expect {
+                assert_eq!(c, e, "n = {n}");
+            } else {
+                // Spot-check one coefficient.
+                let k = 12345 % n;
+                let mut acc = 0u64;
+                for (i, &x) in a.iter().enumerate() {
+                    acc = crate::field::add(acc, mul(x, b[(k + n - i) % n]));
+                }
+                assert_eq!(c[k], acc);
+            }
+        }
+    }
+}

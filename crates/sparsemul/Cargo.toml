@@ -1,0 +1,8 @@
+[package]
+name = "sparsemul"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Output-sensitive sparse polynomial multiplication (additive hashing + cyclic NTT + derivative trick)"
+
+[dependencies]
