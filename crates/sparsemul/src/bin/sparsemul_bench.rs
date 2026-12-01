@@ -3,7 +3,7 @@
 //! followed by a `#` comment line with the per-phase breakdown.
 use sparsemul::field::Q;
 use sparsemul::mul::{Options, mul_sparse};
-use sparsemul::poly::{SplitMix, add_constant, power_of_linear, random_poly};
+use sparsemul::poly::{SplitMix, add_constant, pearce, power_of_linear, random_poly};
 use std::time::Instant;
 
 fn main() {
@@ -21,13 +21,16 @@ fn main() {
     let threads: usize = args.get(4).map_or(1, |s| s.parse().unwrap());
     let seed: u64 = args.get(5).map_or(1, |s| s.parse().unwrap());
     let terms: usize = args.get(6).map_or(10000, |s| s.parse().unwrap());
-    let alpha: f64 = args.get(7).map_or(1.5, |s| s.parse().unwrap());
+    let alpha: f64 = args.get(7).map_or(1.0, |s| s.parse().unwrap());
     let repeats: usize = args.get(8).map_or(1, |s| s.parse().unwrap());
 
     let (f, g) = if family == "pow" {
         let f = power_of_linear(nvars, k);
         let g = add_constant(&f, 1);
         (f, g)
+    } else if family == "pearce" {
+        assert_eq!(nvars, 5, "pearce needs NVARS = 5");
+        pearce(k)
     } else {
         let mut rng = SplitMix(seed);
         let f = random_poly(nvars, k, terms, &mut rng);

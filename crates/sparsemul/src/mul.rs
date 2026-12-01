@@ -33,11 +33,11 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             threads: 1,
-            alpha: 1.5,
+            alpha: 1.0,
             seed: 0x5EED,
             verify: true,
             max_tables: 6,
-            keep_empty_fraction: 0.1,
+            keep_empty_fraction: 0.05,
         }
     }
 }
@@ -72,7 +72,8 @@ pub struct Stats {
 
 #[derive(Debug)]
 pub enum Error {
-    /// The packed exponents of the product do not fit in one field element.
+    /// The exponent vectors of the product cannot be packed into one field element (the product
+    /// of the per-variable ranges exceeds the modulus).
     ExponentsTooWide { bits: u32 },
     /// No progress after many rounds (should not happen for non-adversarial inputs).
     TooManyRounds,
@@ -80,75 +81,124 @@ pub enum Error {
     VerificationFailed,
 }
 
-/// Bit layout of packed exponent vectors of the product (variable 0 is the most significant, so
-/// the integer order of packed exponents is the lexicographic order).
+/// Packing of the exponent vectors of the product into one integer below `Q`. Variable 0 is the
+/// most significant, so the integer order of packed exponents is the lexicographic order, and
+/// packing is additive (no carries between variables, because every field has room for the
+/// largest exponent of the product).
+///
+/// Bit fields are used when they fit (decoding is shifts and masks); otherwise a mixed radix
+/// representation with radix `bound + 1` per variable, which is as tight as possible.
 struct Layout {
+    bounds: Vec<u64>,
+    bitfield: bool,
     shifts: Vec<u32>,
     masks: Vec<u64>,
-    bounds: Vec<u64>,
-    bits: u32,
+    /// Place values of the mixed radix representation.
+    mults: Vec<u64>,
+    /// Packed exponents are below this value.
+    limit: u64,
 }
 
 impl Layout {
-    fn new(f: &SparsePoly, g: &SparsePoly) -> Self {
+    fn new(f: &SparsePoly, g: &SparsePoly) -> Result<Self, Error> {
         let bounds: Vec<u64> = f
             .max_degrees()
             .iter()
             .zip(g.max_degrees())
             .map(|(a, b)| *a as u64 + b as u64)
             .collect();
+        let nvars = bounds.len();
         let widths: Vec<u32> = bounds.iter().map(|b| 64 - b.leading_zeros()).collect();
-        let mut shifts = vec![0u32; bounds.len()];
+        let bits: u32 = widths.iter().sum();
+        let mut shifts = vec![0u32; nvars];
+        let mut masks = vec![0u64; nvars];
+        let mut mults = vec![1u64; nvars];
+        let mut limit = 1u128;
+        let bitfield = bits <= 61;
         let mut acc = 0u32;
-        for j in (0..bounds.len()).rev() {
-            shifts[j] = acc;
-            acc += widths[j];
+        for j in (0..nvars).rev() {
+            if bitfield {
+                shifts[j] = acc;
+                masks[j] = if widths[j] == 0 {
+                    0
+                } else {
+                    (1u64 << widths[j]) - 1
+                };
+                acc += widths[j];
+            } else {
+                if limit >= Q as u128 {
+                    return Err(Error::ExponentsTooWide { bits });
+                }
+                mults[j] = limit as u64;
+                limit *= bounds[j] as u128 + 1;
+            }
         }
-        let masks = widths
-            .iter()
-            .map(|w| if *w == 0 { 0 } else { (1u64 << w) - 1 })
-            .collect();
-        Layout {
+        if bitfield {
+            limit = 1u128 << bits;
+        } else if limit >= Q as u128 {
+            return Err(Error::ExponentsTooWide { bits });
+        }
+        Ok(Layout {
+            bounds,
+            bitfield,
             shifts,
             masks,
-            bounds,
-            bits: acc,
-        }
+            mults,
+            limit: limit as u64,
+        })
     }
 
     #[inline(always)]
     fn pack(&self, e: &[u32]) -> u64 {
         let mut p = 0u64;
-        for (ej, s) in e.iter().zip(&self.shifts) {
-            p |= (*ej as u64) << s;
+        if self.bitfield {
+            for (ej, s) in e.iter().zip(&self.shifts) {
+                p |= (*ej as u64) << s;
+            }
+        } else {
+            for (ej, m) in e.iter().zip(&self.mults) {
+                p += *ej as u64 * m;
+            }
         }
         p
+    }
+
+    /// Calls `visit(j, e_j)` for every variable.
+    #[inline(always)]
+    fn for_each_field(&self, p: u64, mut visit: impl FnMut(usize, u64)) {
+        if self.bitfield {
+            for j in 0..self.bounds.len() {
+                visit(j, (p >> self.shifts[j]) & self.masks[j]);
+            }
+        } else {
+            let mut rem = p;
+            for (j, m) in self.mults.iter().enumerate() {
+                let ej = rem / m;
+                rem -= ej * m;
+                visit(j, ej);
+            }
+        }
     }
 
     /// Hash of a packed exponent, or `None` if it is not a possible exponent of the product.
     #[inline(always)]
     fn hash_checked(&self, p: u64, r: &[u64], mask: u64) -> Option<u64> {
-        if self.bits < 64 && p >> self.bits != 0 {
+        if p >= self.limit {
             return None;
         }
         let mut h = 0u64;
-        for (j, rj) in r.iter().enumerate() {
-            let ej = (p >> self.shifts[j]) & self.masks[j];
-            if ej > self.bounds[j] {
-                return None;
-            }
-            h = h.wrapping_add(ej.wrapping_mul(*rj));
-        }
-        Some(h & mask)
+        let mut ok = true;
+        self.for_each_field(p, |j, ej| {
+            ok &= ej <= self.bounds[j];
+            h = h.wrapping_add(ej.wrapping_mul(r[j]));
+        });
+        if ok { Some(h & mask) } else { None }
     }
 
     #[inline(always)]
     fn hash(&self, p: u64, r: &[u64], mask: u64) -> u64 {
         let mut h = 0u64;
-        for (j, rj) in r.iter().enumerate() {
-            let ej = (p >> self.shifts[j]) & self.masks[j];
-            h = h.wrapping_add(ej.wrapping_mul(*rj));
-        }
+        self.for_each_field(p, |j, ej| h = h.wrapping_add(ej.wrapping_mul(r[j])));
         h & mask
     }
 }
@@ -221,10 +271,12 @@ fn product_table(
     log_n: u32,
     tb: &Tables,
     threads: usize,
+    probe: bool,
     stats: &mut Stats,
-) -> Table {
+) -> Result<Table, usize> {
     let n = 1usize << log_n;
     let mask = (n - 1) as u64;
+    let mont_r = pow(2, 64);
     let t0 = Instant::now();
     let (mut a, mut a1, mut b, mut b1) =
         (vec![0u64; n], vec![0u64; n], vec![0u64; n], vec![0u64; n]);
@@ -240,6 +292,57 @@ fn product_table(
         );
     }
     stats.t_fill += t0.elapsed().as_secs_f64();
+
+    if probe {
+        // The output size is still unknown: compute the plain product first, and spend the
+        // other half of the work only if the table is not saturated.
+        let t0 = Instant::now();
+        let per = threads.div_ceil(2).max(1);
+        {
+            let (a, b) = (&mut a, &mut b);
+            run_parallel(
+                threads,
+                vec![
+                    Box::new(move || tb.forward_par(a, per)),
+                    Box::new(move || tb.forward_par(b, per)),
+                ],
+            );
+        }
+        let mut c: Vec<u64> = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| mont(reduce_2q(*x), reduce_2q(*y)))
+            .collect();
+        tb.inverse_par(&mut c, mont_r, threads);
+        let empty = c.iter().filter(|x| **x == 0).count();
+        if empty < 16 {
+            stats.t_forward += t0.elapsed().as_secs_f64();
+            return Err(empty);
+        }
+        {
+            let (a1, b1) = (&mut a1, &mut b1);
+            run_parallel(
+                threads,
+                vec![
+                    Box::new(move || tb.forward_par(a1, per)),
+                    Box::new(move || tb.forward_par(b1, per)),
+                ],
+            );
+        }
+        for i in 0..n {
+            let (x, x1) = (reduce_2q(a[i]), reduce_2q(a1[i]));
+            let (y, y1) = (reduce_2q(b[i]), reduce_2q(b1[i]));
+            a1[i] = add(mont(x1, y), mont(x, y1));
+        }
+        tb.inverse_par(&mut a1, mont_r, threads);
+        stats.t_forward += t0.elapsed().as_secs_f64();
+        return Ok(Table {
+            plain: c,
+            weighted: a1,
+            r,
+            mask,
+        });
+    }
 
     let t0 = Instant::now();
     {
@@ -285,7 +388,6 @@ fn product_table(
 
     let t0 = Instant::now();
     {
-        let mont_r = pow(2, 64);
         let per = threads.div_ceil(2).max(1);
         let (a, a1) = (&mut a, &mut a1);
         run_parallel(
@@ -297,12 +399,12 @@ fn product_table(
         );
     }
     stats.t_inverse += t0.elapsed().as_secs_f64();
-    Table {
+    Ok(Table {
         plain: a,
         weighted: a1,
         r,
         mask,
-    }
+    })
 }
 
 /// Removes the known terms from a fresh table. Each thread owns a contiguous range of buckets.
@@ -531,10 +633,7 @@ pub fn mul_sparse(
             stats,
         ));
     }
-    let layout = Layout::new(f, g);
-    if layout.bits > 61 {
-        return Err(Error::ExponentsTooWide { bits: layout.bits });
-    }
+    let layout = Layout::new(f, g)?;
     let layout = &layout;
     let pf: Vec<u64> = f.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
     let pg: Vec<u64> = g.exps.chunks_exact(nvars).map(|e| layout.pack(e)).collect();
@@ -583,6 +682,7 @@ pub fn mul_sparse(
     let max_len = f.len().max(g.len());
     let mut log_n = (usize::BITS - (2 * max_len - 1).leading_zeros()).max(8);
     let mut done = false;
+    let mut probing = true;
 
     for _round in 0..64 {
         let n = 1usize << log_n;
@@ -594,7 +694,25 @@ pub fn mul_sparse(
         stats.t_tables += t0.elapsed().as_secs_f64();
 
         let r: Vec<u64> = (0..nvars).map(|_| rng.next()).collect();
-        let mut table = product_table(f, g, &cf, &cg, &pf, &pg, r, log_n, tb, threads, &mut stats);
+        let built = product_table(
+            f, g, &cf, &cg, &pf, &pg, r, log_n, tb, threads, probing, &mut stats,
+        );
+        let mut table = match built {
+            Ok(table) => table,
+            Err(empty) => {
+                // Saturated: the output is much larger than the table. Enlarge and retry.
+                stats.rounds.push(Round {
+                    log_n,
+                    direct: 0,
+                    peeled: 0,
+                    unresolved_buckets: n - empty,
+                    empty_buckets: empty,
+                });
+                log_n = (log_n + 2).min(40);
+                continue;
+            }
+        };
+        probing = false;
 
         let t0 = Instant::now();
         subtract_known(&mut table, &known, layout, threads);
@@ -711,13 +829,12 @@ pub fn mul_sparse(
                         if c == 0 {
                             continue;
                         }
-                        for (j, inv_j) in inv_scale.iter().enumerate() {
-                            let ej = (p >> layout.shifts[j]) & layout.masks[j];
+                        layout.for_each_field(p, |j, ej| {
                             exps.push(ej as u32);
                             if ej != 0 {
-                                c = mul(c, inv_j[ej as usize]);
+                                c = mul(c, inv_scale[j][ej as usize]);
                             }
-                        }
+                        });
                         coeffs.push(c);
                     }
                     (exps, coeffs)
@@ -769,7 +886,14 @@ mod tests {
     #[test]
     fn matches_naive_on_random() {
         let mut rng = SplitMix(7);
-        for (nvars, deg, terms) in [(3, 30, 200), (6, 8, 300), (10, 4, 150), (1, 1000, 100)] {
+        for (nvars, deg, terms) in [
+            (3, 30, 200),
+            (6, 8, 300),
+            (10, 4, 150),
+            (1, 1000, 100),
+            (16, 9, 200),
+            (3, 200000, 100),
+        ] {
             let f = random_poly(nvars, deg, terms, &mut rng);
             let g = random_poly(nvars, deg, terms, &mut rng);
             for threads in [1, 3] {

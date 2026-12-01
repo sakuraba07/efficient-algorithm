@@ -2,6 +2,8 @@
  *
  * Usage: flint_mpoly_mul FAMILY NVARS K [THREADS] [SEED] [TERMS]
  *   FAMILY = pow    : f = (1 + x1 + ... + xv)^K,           g = f + 1
+ *   FAMILY = pearce : f = (1 + x + y + 2z^2 + 3t^3 + 5u^5)^K, g = (1 + u + t + 2z^2 + 3y^3 + 5x^5)^K
+ *                     (the sparse 5-variable benchmark of Monagan and Pearce; NVARS must be 5)
  *   FAMILY = rand   : f, g = TERMS random monomials of total degree <= K
  * Prints one CSV line per algorithm:
  *   family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check
@@ -89,6 +91,15 @@ int main(int argc, char **argv)
         }
         nmod_mpoly_pow_ui(f, g, k, ctx);
         nmod_mpoly_add_ui(g, f, 1, ctx);
+    }
+    else if (!strcmp(family, "pearce"))
+    {
+        const char *vars[5] = {"x", "y", "z", "t", "u"};
+        if (nvars != 5) { fprintf(stderr, "pearce needs NVARS = 5\n"); return 1; }
+        nmod_mpoly_set_str_pretty(x, "1+x+y+2*z^2+3*t^3+5*u^5", vars, ctx);
+        nmod_mpoly_pow_ui(f, x, k, ctx);
+        nmod_mpoly_set_str_pretty(x, "1+u+t+2*z^2+3*y^3+5*x^5", vars, ctx);
+        nmod_mpoly_pow_ui(g, x, k, ctx);
     }
     else
     {

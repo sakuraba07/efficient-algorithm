@@ -217,3 +217,40 @@ pub fn mul_naive(f: &SparsePoly, g: &SparsePoly) -> SparsePoly {
     }
     SparsePoly::from_terms(f.nvars, map.into_iter().collect())
 }
+
+/// `base^k` by repeated schoolbook multiplication (for building test instances).
+pub fn power(base: &SparsePoly, k: u32) -> SparsePoly {
+    let mut acc = SparsePoly::from_terms(base.nvars, vec![(vec![0; base.nvars], 1)]);
+    for _ in 0..k {
+        acc = mul_naive(&acc, base);
+    }
+    acc
+}
+
+/// The sparse 5-variable benchmark of Monagan and Pearce:
+/// `f = (1 + x + y + 2z^2 + 3t^3 + 5u^5)^k`, `g = (1 + u + t + 2z^2 + 3y^3 + 5x^5)^k`.
+pub fn pearce(k: u32) -> (SparsePoly, SparsePoly) {
+    let f = SparsePoly::from_terms(
+        5,
+        vec![
+            (vec![0, 0, 0, 0, 0], 1),
+            (vec![1, 0, 0, 0, 0], 1),
+            (vec![0, 1, 0, 0, 0], 1),
+            (vec![0, 0, 2, 0, 0], 2),
+            (vec![0, 0, 0, 3, 0], 3),
+            (vec![0, 0, 0, 0, 5], 5),
+        ],
+    );
+    let g = SparsePoly::from_terms(
+        5,
+        vec![
+            (vec![0, 0, 0, 0, 0], 1),
+            (vec![0, 0, 0, 0, 1], 1),
+            (vec![0, 0, 0, 1, 0], 1),
+            (vec![0, 0, 2, 0, 0], 2),
+            (vec![0, 3, 0, 0, 0], 3),
+            (vec![5, 0, 0, 0, 0], 5),
+        ],
+    );
+    (power(&f, k), power(&g, k))
+}
