@@ -18,7 +18,7 @@
 #include <string.h>
 #include <time.h>
 
-#define PRIME UWORD(4611615649683210241) /* (2^20 - 1) * 2^42 + 1, same as crates/sparsemul */
+#define PRIME UWORD(4611615649683210241) /* (2^18 - 1) * 2^46 + 1, same as crates/sparsemul */
 
 static double now(void)
 {

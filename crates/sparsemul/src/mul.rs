@@ -757,7 +757,7 @@ pub fn mul_sparse(
     let (cf, cg) = (scaled(f), scaled(g));
     stats.t_scale += t0.elapsed().as_secs_f64();
 
-    let mut ntt = Tables::new(1, 1);
+    let mut ntt: Tables = Tables::new(1, 1);
     let mut tables: Vec<Table> = Vec::new();
     let mut known: Vec<(u64, u64)> = Vec::new();
     let max_len = f.len().max(g.len());
