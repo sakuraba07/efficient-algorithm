@@ -54,7 +54,7 @@ impl Default for Options {
             verify: true,
             max_tables: 6,
             keep_empty_fraction: 0.05,
-            threshold: 40.0,
+            threshold: 25.0,
             multiplicity_cap: 2.4,
         }
     }
