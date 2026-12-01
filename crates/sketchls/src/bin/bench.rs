@@ -146,14 +146,20 @@ fn main() {
     println!("dgels,,,,,,,{t_gels:.4},,0,0");
     {
         let mut t_ne = f64::INFINITY;
-        let mut x_ne = Vec::new();
+        let mut x_ne = Ok(Vec::new());
         for _ in 0..reps {
             let t0 = Instant::now();
             x_ne = lapack::normal_eq(n, d, &a, &rhs);
             t_ne = t_ne.min(t0.elapsed().as_secs_f64());
         }
-        let (dx, rr) = errs(&x_ne);
-        println!("normal_eq,,,,,,,{t_ne:.4},,{dx:.2e},{rr:.2e}");
+        match x_ne {
+            Ok(x) => {
+                let (dx, rr) = errs(&x);
+                println!("normal_eq,,,,,,,{t_ne:.4},,{dx:.2e},{rr:.2e}");
+            }
+            // Not positive definite numerically: the method fails on this problem.
+            Err(k) => println!("normal_eq,,,,,,,{t_ne:.4},,failed (dpotrf info = {k}),"),
+        }
     }
 
     let variants: Vec<(usize, usize, Option<usize>, &str)> = configs

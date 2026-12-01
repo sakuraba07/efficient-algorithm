@@ -218,7 +218,11 @@ pub fn trsv_upper(trans: bool, n: usize, r: &[f64], ld: usize, x: &mut [f64]) {
 }
 
 /// Normal equations `AᵀA x = Aᵀb` by `dsyrk` + Cholesky (fast; loses accuracy as κ(A)²).
-pub fn normal_eq(m: usize, n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
+///
+/// Returns `Err(k)` when the Cholesky factorization breaks down at the leading minor of order `k`
+/// (`dpotrf`'s `info`): for κ(A)² near 1/ε the computed `AᵀA` is no longer positive definite.
+/// Whether that happens depends on rounding, hence on the BLAS in use.
+pub fn normal_eq(m: usize, n: usize, a: &[f64], b: &[f64]) -> Result<Vec<f64>, i32> {
     let (mi, ni, one) = (ci(m), ci(n), 1);
     let (u, t) = (b'U' as c_char, b'T' as c_char);
     let mut c = vec![0.0; n * n];
@@ -239,7 +243,9 @@ pub fn normal_eq(m: usize, n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
             &ni,
         );
         dpotrf_(&u, &ni, c.as_mut_ptr(), &ni, &mut info);
-        assert_eq!(info, 0, "dpotrf failed");
+        if info != 0 {
+            return Err(info);
+        }
         dpotrs_(
             &u,
             &ni,
@@ -252,7 +258,7 @@ pub fn normal_eq(m: usize, n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
         );
     }
     assert_eq!(info, 0, "dpotrs failed");
-    x
+    Ok(x)
 }
 
 /// `C = A B` for column-major `A` (`m x k`) and `B` (`k x n`).
