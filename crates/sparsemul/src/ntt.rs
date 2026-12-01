@@ -5,6 +5,7 @@
 //! the evaluation tree uses a single twiddle factor, and the recursion is depth-first so that small
 //! blocks stay in cache. Values are kept lazily reduced (Harvey's butterflies).
 use crate::field::{Q, add, inv, mont, mul, mul_shoup, pow, root_of_unity, shoup, to_mont};
+use std::mem::MaybeUninit;
 
 const TWO_Q: u64 = 2 * Q;
 /// Blocks up to this length are transformed layer by layer.
@@ -22,26 +23,44 @@ pub struct Tables {
 
 impl Tables {
     pub fn new(log_max: u32, threads: usize) -> Self {
-        let log_max = log_max.max(1);
+        // Entry 1 is the root (level 0, twiddle 1); entry 0 is unused.
+        let one = (1u64, shoup(1));
+        let mut tables = Tables {
+            log_max: 1,
+            fwd: vec![one; 2],
+            inv: vec![one; 2],
+        };
+        tables.extend_to(log_max, threads);
+        tables
+    }
+
+    /// Adds the levels needed for transforms of length up to `2^log_max` (existing levels do not
+    /// depend on the maximal length and are kept).
+    pub fn extend_to(&mut self, log_max: u32, threads: usize) {
+        if log_max <= self.log_max {
+            return;
+        }
         let n = 1usize << log_max;
-        let mut fwd = vec![(1u64, shoup(1)); n];
-        let mut inv_t = vec![(1u64, shoup(1)); n];
+        self.fwd.reserve_exact(n - self.fwd.len());
+        self.inv.reserve_exact(n - self.inv.len());
         // Node (d, i) uses w_{2m}^{bitrev_d(i)} with m = 2^d, where w_{2m} is a primitive 2m-th root.
-        let mut fwd_rest = &mut fwd[2..];
-        let mut inv_rest = &mut inv_t[2..];
-        for d in 1..log_max {
+        for d in self.log_max..log_max {
             let m = 1usize << d;
-            let (fwd_level, fr) = fwd_rest.split_at_mut(m);
-            let (inv_level, ir) = inv_rest.split_at_mut(m);
-            fwd_rest = fr;
-            inv_rest = ir;
-            fill_level(fwd_level, inv_level, root_of_unity(d + 1), d, threads);
+            debug_assert_eq!(self.fwd.len(), m);
+            fill_level(
+                &mut self.fwd.spare_capacity_mut()[..m],
+                &mut self.inv.spare_capacity_mut()[..m],
+                root_of_unity(d + 1),
+                d,
+                threads,
+            );
+            // SAFETY: `fill_level` initialized the first `m` spare elements of both vectors.
+            unsafe {
+                self.fwd.set_len(2 * m);
+                self.inv.set_len(2 * m);
+            }
         }
-        Tables {
-            log_max,
-            fwd,
-            inv: inv_t,
-        }
+        self.log_max = log_max;
     }
 
     pub fn log_max(&self) -> u32 {
@@ -116,7 +135,7 @@ impl Tables {
         if threads <= 1 || n <= PAR_MIN_LEN {
             return self.fwd_rec(a, node);
         }
-        fwd_block(a, self.fwd[node]);
+        block_par(a, self.fwd[node], threads, fwd_pairs);
         let (lo, hi) = a.split_at_mut(n / 2);
         std::thread::scope(|scope| {
             scope.spawn(|| self.fwd_par(lo, 2 * node, threads / 2));
@@ -153,7 +172,7 @@ impl Tables {
             scope.spawn(|| self.inv_par(lo, 2 * node, threads / 2));
             self.inv_par(hi, 2 * node + 1, threads - threads / 2);
         });
-        inv_block(a, self.inv[node]);
+        block_par(a, self.inv[node], threads, inv_pairs);
     }
 
     fn fwd_rec(&self, a: &mut [u64], node: usize) {
@@ -206,10 +225,11 @@ impl Tables {
 }
 
 /// Fills one level of the twiddle tables: entry `i` is `w^{bitrev_d(i)}` (forward) and its
-/// inverse, each with its Shoup constant. `w` is a primitive `2m`-th root for `m = level.len()`.
+/// inverse, each with its Shoup constant. `w` is a primitive `2m`-th root for `m = fwd.len()`.
+/// Every element of `fwd` and `inv_level` is initialized on return.
 fn fill_level(
-    fwd: &mut [(u64, u64)],
-    inv_level: &mut [(u64, u64)],
+    fwd: &mut [MaybeUninit<(u64, u64)>],
+    inv_level: &mut [MaybeUninit<(u64, u64)>],
     w: u64,
     d: u32,
     threads: usize,
@@ -218,19 +238,21 @@ fn fill_level(
     let threads = if m < 1 << 14 { 1 } else { threads.max(1) };
     let chunk = m.div_ceil(threads);
     // Powers of w with their Shoup constants, in natural order.
-    let mut pw = vec![(1u64, 0u64); m];
+    let mut pw: Vec<(u64, u64)> = Vec::with_capacity(m);
     let w_mont = to_mont(w);
     std::thread::scope(|scope| {
-        for (k, part) in pw.chunks_mut(chunk).enumerate() {
+        for (k, part) in pw.spare_capacity_mut()[..m].chunks_mut(chunk).enumerate() {
             scope.spawn(move || {
                 let mut acc = pow(w, (k * chunk) as u64);
                 for x in part.iter_mut() {
-                    *x = (acc, shoup(acc));
+                    x.write((acc, shoup(acc)));
                     acc = mont(acc, w_mont);
                 }
             });
         }
     });
+    // SAFETY: the threads above wrote all `m` elements.
+    unsafe { pw.set_len(m) };
     let pw = &pw;
     std::thread::scope(|scope| {
         for (k, (fpart, ipart)) in fwd
@@ -242,23 +264,29 @@ fn fill_level(
                 for (off, (f, g)) in fpart.iter_mut().zip(ipart.iter_mut()).enumerate() {
                     let i = (k * chunk + off) as u64;
                     let e = (i.reverse_bits() >> (64 - d)) as usize;
-                    *f = pw[e];
+                    f.write(pw[e]);
                     // w^{-e} = -w^{m - e}, and the Shoup constant of Q - u is !shoup(u).
-                    *g = if e == 0 {
+                    g.write(if e == 0 {
                         pw[0]
                     } else {
                         (Q - pw[m - e].0, !pw[m - e].1)
-                    };
+                    });
                 }
             });
         }
     });
 }
 
-/// `(x, y) -> (x + w y, x - w y)`; inputs below `4Q`, outputs below `4Q`.
+/// `(x, y) -> (x + w y, x - w y)` for `x` in the first half of the block and `y` in the second;
+/// inputs below `4Q`, outputs below `4Q`.
 #[inline(always)]
-fn fwd_block(block: &mut [u64], (w, ws): (u64, u64)) {
+fn fwd_block(block: &mut [u64], tw: (u64, u64)) {
     let (lo, hi) = block.split_at_mut(block.len() / 2);
+    fwd_pairs(lo, hi, tw);
+}
+
+#[inline(always)]
+fn fwd_pairs(lo: &mut [u64], hi: &mut [u64], (w, ws): (u64, u64)) {
     if w == 1 {
         for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
             let u = if *x >= TWO_Q { *x - TWO_Q } else { *x };
@@ -278,8 +306,13 @@ fn fwd_block(block: &mut [u64], (w, ws): (u64, u64)) {
 
 /// `(x, y) -> (x + y, (x - y) w)`; inputs below `2Q`, outputs below `2Q`.
 #[inline(always)]
-fn inv_block(block: &mut [u64], (w, ws): (u64, u64)) {
+fn inv_block(block: &mut [u64], tw: (u64, u64)) {
     let (lo, hi) = block.split_at_mut(block.len() / 2);
+    inv_pairs(lo, hi, tw);
+}
+
+#[inline(always)]
+fn inv_pairs(lo: &mut [u64], hi: &mut [u64], (w, ws): (u64, u64)) {
     for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
         let u = *x;
         let v = *y;
@@ -287,6 +320,22 @@ fn inv_block(block: &mut [u64], (w, ws): (u64, u64)) {
         *x = if s >= TWO_Q { s - TWO_Q } else { s };
         *y = mul_shoup(u + TWO_Q - v, w, ws);
     }
+}
+
+/// Applies `op` to the two halves of a block, split over `threads` threads.
+fn block_par(
+    block: &mut [u64],
+    tw: (u64, u64),
+    threads: usize,
+    op: fn(&mut [u64], &mut [u64], (u64, u64)),
+) {
+    let (lo, hi) = block.split_at_mut(block.len() / 2);
+    let chunk = lo.len().div_ceil(threads.max(1));
+    std::thread::scope(|scope| {
+        for (l, h) in lo.chunks_mut(chunk).zip(hi.chunks_mut(chunk)) {
+            scope.spawn(move || op(l, h, tw));
+        }
+    });
 }
 
 /// Reduces lazily reduced values (below `4Q`) to below `2Q`.

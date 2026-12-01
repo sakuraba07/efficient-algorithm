@@ -13,7 +13,13 @@ cargo build --release -p sketchls
 {
   echo "# $(date -u +%FT%TZ) $(uname -srm)"
   echo "# $(rustc --version)"
-  [ "$(uname -s)" = Darwin ] && echo "# $(sysctl -n machdep.cpu.brand_string)"
+  echo "# cargo profile: release (opt-level 3, lto fat, codegen-units 1)"
+  echo "# repetitions: ${REPS:-3} (minimum reported); threads: all available (see the CSV headers)"
+  if [ "$(uname -s)" = Darwin ]; then
+    echo "# $(sysctl -n machdep.cpu.brand_string), BLAS/LAPACK: Accelerate"
+  else
+    echo "# BLAS/LAPACK: OpenBLAS $(pkg-config --modversion openblas 2>/dev/null || echo unknown)"
+  fi
 } > "$OUT.meta"
 # certified (d = 200, delta = 1/100; see lean-sparsestack/SparseStackCert/Instances.lean),
 # heuristic (no guarantee), and the universal rule of the upstream theorem.

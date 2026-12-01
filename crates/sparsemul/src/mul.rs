@@ -419,7 +419,8 @@ fn product_table(
 }
 
 /// Removes `terms` from a table. With `collect`, returns the buckets it touched that are still
-/// nonzero.
+/// nonzero (without duplicates, as long as `terms` fits in one batch; otherwise a bucket can
+/// appear once per batch, which is harmless).
 ///
 /// Large batches are first partitioned by bucket range, so that the updates of one partition stay
 /// in cache; each thread then owns a contiguous range of partitions.
@@ -443,6 +444,8 @@ fn remove_terms(
                 touched.push(i as u32);
             }
         }
+        touched.sort_unstable();
+        touched.dedup();
         return touched;
     }
     let threads = threads.max(1);
@@ -495,6 +498,9 @@ fn remove_terms(
                                 }
                             }
                         }
+                        // Threads own disjoint bucket ranges, so this removes all duplicates.
+                        touched.sort_unstable();
+                        touched.dedup();
                         touched
                     })
                 })
@@ -511,16 +517,17 @@ fn remove_terms(
 /// A term found alone in a bucket: `(packed exponent, coefficient, bucket)`.
 type Found = (u64, u64, u32);
 
-/// Scans a table: returns the terms sitting alone in a bucket, plus the number of empty buckets.
-fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, usize) {
+/// Scans a table: removes the terms sitting alone in a bucket from it and returns them, plus the
+/// number of buckets that were empty.
+fn scan_table(table: &mut Table, layout: &Layout, threads: usize) -> (Vec<Found>, usize) {
     let n = table.plain.len();
     let chunk = n.div_ceil(threads.max(1));
     let (r, mask) = (&table.r, table.mask);
     let parts: Vec<(Vec<Found>, usize)> = std::thread::scope(|scope| {
         let handles: Vec<_> = table
             .plain
-            .chunks(chunk)
-            .zip(table.weighted.chunks(chunk))
+            .chunks_mut(chunk)
+            .zip(table.weighted.chunks_mut(chunk))
             .enumerate()
             .map(|(k, (plain, weighted))| {
                 scope.spawn(move || {
@@ -531,11 +538,12 @@ fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, us
                     let mut invs: Vec<u64> = Vec::with_capacity(4096);
                     let mut scratch: Vec<u64> = Vec::with_capacity(4096);
                     // Batches small enough to stay in cache.
-                    for (bk, block) in plain.chunks(4096).enumerate() {
+                    for start in (0..plain.len()).step_by(4096) {
                         idxs.clear();
                         invs.clear();
-                        for (off, &c) in block.iter().enumerate() {
-                            let i = bk * 4096 + off;
+                        let end = (start + 4096).min(plain.len());
+                        for (off, &c) in plain[start..end].iter().enumerate() {
+                            let i = start + off;
                             if c != 0 {
                                 idxs.push(i as u32);
                                 invs.push(c);
@@ -550,6 +558,8 @@ fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, us
                             let bucket = (lo + i) as u64;
                             if layout.hash_checked(p, r, mask) == Some(bucket) {
                                 found.push((p, plain[i], bucket as u32));
+                                plain[i] = 0;
+                                weighted[i] = 0;
                             }
                         }
                     }
@@ -568,8 +578,13 @@ fn scan_table(table: &Table, layout: &Layout, threads: usize) -> (Vec<Found>, us
 }
 
 /// Looks at the given buckets of a table and returns the terms sitting alone in one of them.
+///
+/// A term that also sits alone in a bucket of one of the `earlier` tables is skipped: it was
+/// already reported when that table was inspected in the same wave (a bucket can only come to
+/// hold a single term through a removal, and every bucket touched by a removal is inspected).
 fn inspect_buckets(
     table: &Table,
+    earlier: &[Table],
     buckets: &[u32],
     layout: &Layout,
     threads: usize,
@@ -598,7 +613,15 @@ fn inspect_buckets(
                                 continue;
                             }
                             let p = mont(table.weighted[i as usize], ci);
-                            if layout.hash_checked(p, &table.r, table.mask) == Some(i as u64) {
+                            if layout.hash_checked(p, &table.r, table.mask) != Some(i as u64) {
+                                continue;
+                            }
+                            let cp = table.weighted[i as usize];
+                            let duplicate = earlier.iter().any(|t| {
+                                let k = layout.hash(p, &t.r, t.mask) as usize;
+                                t.plain[k] == c && t.weighted[k] == cp
+                            });
+                            if !duplicate {
                                 found.push((p, c));
                             }
                         }
@@ -630,19 +653,43 @@ fn parallel_sort(known: Vec<(u64, u64)>, parts: usize) -> Vec<Vec<(u64, u64)>> {
     let splitters: Vec<u64> = (1..parts)
         .map(|j| sample[j * sample.len() / parts])
         .collect();
-    let mut buckets: Vec<Vec<(u64, u64)>> = (0..parts)
-        .map(|_| Vec::with_capacity(known.len() / parts * 5 / 4))
-        .collect();
-    for t in known {
-        let j = splitters.partition_point(|&s| s > t.0);
-        buckets[j].push(t);
-    }
-    std::thread::scope(|scope| {
-        for b in buckets.iter_mut() {
-            scope.spawn(move || b.sort_unstable_by_key(|x| std::cmp::Reverse(x.0)));
-        }
+    let splitters = &splitters;
+    let chunk = known.len().div_ceil(parts);
+    let local: Vec<Vec<Vec<(u64, u64)>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = known
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut buckets: Vec<Vec<(u64, u64)>> = (0..parts)
+                        .map(|_| Vec::with_capacity(part.len() / parts * 5 / 4 + 16))
+                        .collect();
+                    for &t in part {
+                        buckets[splitters.partition_point(|&s| s > t.0)].push(t);
+                    }
+                    buckets
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    buckets
+    drop(known);
+    let local = &local;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..parts)
+            .map(|j| {
+                scope.spawn(move || {
+                    let mut all: Vec<(u64, u64)> =
+                        Vec::with_capacity(local.iter().map(|l| l[j].len()).sum());
+                    for l in local {
+                        all.extend_from_slice(&l[j]);
+                    }
+                    all.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+                    all
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
 }
 
 /// Product of two sparse polynomials (terms sorted lexicographically, largest first).
@@ -710,7 +757,7 @@ pub fn mul_sparse(
     let (cf, cg) = (scaled(f), scaled(g));
     stats.t_scale += t0.elapsed().as_secs_f64();
 
-    let mut ntt: Option<Tables> = None;
+    let mut ntt = Tables::new(1, 1);
     let mut tables: Vec<Table> = Vec::new();
     let mut known: Vec<(u64, u64)> = Vec::new();
     let max_len = f.len().max(g.len());
@@ -721,10 +768,8 @@ pub fn mul_sparse(
     for _round in 0..64 {
         let n = 1usize << log_n;
         let t0 = Instant::now();
-        if ntt.as_ref().is_none_or(|t| t.log_max() < log_n) {
-            ntt = Some(Tables::new(log_n, threads));
-        }
-        let tb = ntt.as_ref().unwrap();
+        ntt.extend_to(log_n, threads);
+        let tb = &ntt;
         stats.t_tables += t0.elapsed().as_secs_f64();
 
         let r: Vec<u64> = (0..nvars).map(|_| rng.next()).collect();
@@ -753,7 +798,7 @@ pub fn mul_sparse(
         stats.t_subtract += t0.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
-        let (found, empty) = scan_table(&table, layout, threads);
+        let (found, empty) = scan_table(&mut table, layout, threads);
         stats.t_scan += t0.elapsed().as_secs_f64();
 
         if empty < 16 {
@@ -780,26 +825,42 @@ pub fn mul_sparse(
         drop(found);
         tables.push(table);
         let cur = tables.len() - 1;
+        // The scan already removed the first wave from the fresh table itself.
+        let mut skip_newest = true;
         while !wave.is_empty() {
             known.extend_from_slice(&wave);
             let mut next: Vec<(u64, u64)> = Vec::new();
-            for t in tables.iter_mut() {
-                let touched = remove_terms(t, &wave, layout, threads, true);
-                next.extend(inspect_buckets(t, &touched, layout, threads));
+            let upto = if skip_newest { cur } else { tables.len() };
+            skip_newest = false;
+            for j in 0..upto {
+                let touched = remove_terms(&mut tables[j], &wave, layout, threads, true);
+                let (earlier, rest) = tables.split_at(j);
+                next.extend(inspect_buckets(
+                    &rest[0], earlier, &touched, layout, threads,
+                ));
             }
-            // The same term can show up in several tables (or twice in one list).
-            next.sort_unstable();
-            next.dedup_by_key(|t| t.0);
             wave = next;
         }
         let recovered = known.len() - before;
         let newest = &tables[cur];
-        let unresolved = newest
-            .plain
-            .iter()
-            .zip(&newest.weighted)
-            .filter(|(c, w)| **c != 0 || **w != 0)
-            .count();
+        let chunk = n.div_ceil(threads);
+        let unresolved: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = newest
+                .plain
+                .chunks(chunk)
+                .zip(newest.weighted.chunks(chunk))
+                .map(|(plain, weighted)| {
+                    scope.spawn(move || {
+                        plain
+                            .iter()
+                            .zip(weighted)
+                            .filter(|(c, w)| **c != 0 || **w != 0)
+                            .count()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
         stats.t_peel += t0.elapsed().as_secs_f64();
         stats.rounds.push(Round {
             log_n,
@@ -877,12 +938,22 @@ pub fn mul_sparse(
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let total: usize = pieces.iter().map(|p| p.1.len()).sum();
-    let mut exps = Vec::with_capacity(total * nvars);
-    let mut coeffs = Vec::with_capacity(total);
-    for (e, c) in pieces {
-        exps.extend(e);
-        coeffs.extend(c);
-    }
+    let mut exps = vec![0u32; total * nvars];
+    let mut coeffs = vec![0u64; total];
+    std::thread::scope(|scope| {
+        let (mut exps_rest, mut coeffs_rest) = (&mut exps[..], &mut coeffs[..]);
+        for (e, c) in &pieces {
+            let (e_dst, er) = exps_rest.split_at_mut(e.len());
+            let (c_dst, cr) = coeffs_rest.split_at_mut(c.len());
+            exps_rest = er;
+            coeffs_rest = cr;
+            scope.spawn(move || {
+                e_dst.copy_from_slice(e);
+                c_dst.copy_from_slice(c);
+            });
+        }
+    });
+    drop(pieces);
     let h = SparsePoly {
         nvars,
         exps,
@@ -894,7 +965,8 @@ pub fn mul_sparse(
         let t0 = Instant::now();
         let point: Vec<u64> = (0..nvars).map(|_| rng.next() % Q).collect();
         let lhs = mul(f.evaluate(&point), g.evaluate(&point));
-        let ok = lhs == h.evaluate_par(&point, threads);
+        let bounds: Vec<u32> = layout.bounds.iter().map(|b| *b as u32).collect();
+        let ok = lhs == h.evaluate_bounded(&point, &bounds, threads);
         stats.t_verify += t0.elapsed().as_secs_f64();
         if !ok {
             return Err(Error::VerificationFailed);

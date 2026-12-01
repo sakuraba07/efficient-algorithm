@@ -73,13 +73,18 @@ impl SparsePoly {
 
     /// Same as [`SparsePoly::evaluate`], on up to `threads` threads.
     pub fn evaluate_par(&self, point: &[u64], threads: usize) -> u64 {
+        self.evaluate_bounded(point, &self.max_degrees(), threads)
+    }
+
+    /// Same as [`SparsePoly::evaluate_par`], given an upper bound on the exponent of each variable
+    /// (saves the pass that computes the largest exponents).
+    pub fn evaluate_bounded(&self, point: &[u64], maxd: &[u32], threads: usize) -> u64 {
         if self.is_empty() {
             return 0;
         }
-        let maxd = self.max_degrees();
         let tables: Vec<Vec<u64>> = point
             .iter()
-            .zip(&maxd)
+            .zip(maxd)
             .map(|(&x, &d)| {
                 // Powers in Montgomery form: one Montgomery product per use.
                 let mut t = Vec::with_capacity(d as usize + 1);
