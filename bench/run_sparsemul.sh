@@ -91,8 +91,23 @@ MOD_INSTANCES=(
   "2147483647 pow 8 10"            # 2^31 - 1: two NTT primes
   "2147483647 pow 12 6"
 )
+# Instances repeated with integer coefficients (FLINT's fmpz_mpoly_mul; modulus column 0; the
+# product is computed modulo one to three NTT primes): FAMILY NVARS K [TERMS].
+INT_INSTANCES=(
+  "pow 6 14"
+  "pow 8 10"
+  "pow 10 8"
+  "pow 12 6"
+  "pow 16 4"
+  "pow 4 20"
+  "pow 4 30"     # coefficients of the product beyond 128 bits
+  "pearce 5 12"
+  "pearce 5 16"
+  "rand 8 12 20000"
+  "rand 8 40 3000"
+)
 NTT_PRIME=4611615649683210241
-if [ -n "${ONLY:-}" ]; then INSTANCES=("$ONLY"); MOD_INSTANCES=("2305843009213693951 $ONLY"); fi
+if [ -n "${ONLY:-}" ]; then INSTANCES=("$ONLY"); MOD_INSTANCES=("2305843009213693951 $ONLY"); INT_INSTANCES=("$ONLY"); fi
 echo "family,nvars,k,threads,len_f,len_g,len_h,algorithm,seconds,eval_check,modulus" > "$OUT.csv"
 run_instance() {
   local modulus=$1 family=$2 nvars=$3 k=$4 terms=${5:-10000}
@@ -116,4 +131,21 @@ done
 for inst in "${MOD_INSTANCES[@]}"; do
   # shellcheck disable=SC2086
   run_instance $inst
+done
+run_int_instance() {
+  local family=$1 nvars=$2 k=$3 terms=${4:-10000}
+  for t in $THREADS; do
+    for _ in $(seq "$REPS"); do
+      if [ "$HAVE_FLINT" = 1 ]; then
+        INT=1 ./target/flint_mpoly_mul "$family" "$nvars" "$k" "$t" 1 "$terms" | grep -v '^#' | tee -a "$OUT.csv"
+      fi
+      for algo in sparse auto; do
+        INT=1 ALGO=$algo ./target/release/sparsemul_bench "$family" "$nvars" "$k" "$t" 1 "$terms" | grep -v '^#' | tee -a "$OUT.csv"
+      done
+    done
+  done
+}
+for inst in "${INT_INSTANCES[@]}"; do
+  # shellcheck disable=SC2086
+  run_int_instance $inst
 done

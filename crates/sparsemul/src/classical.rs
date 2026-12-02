@@ -10,16 +10,58 @@ use crate::poly::SplitMix;
 
 /// Coefficient arithmetic for the classical product: the second factor is preprocessed once.
 pub trait Ring: Sync {
-    fn prepare(&self, b: u64) -> u64;
+    /// Coefficients of the inputs.
+    type In: Copy + Send + Sync;
+    /// Products and their sums.
+    type Out: Copy + Default + PartialEq + Send + Sync;
+    fn prepare(&self, b: Self::In) -> Self::In;
     /// `a * b` for a plain `a` and a prepared `b`.
-    fn mul(&self, a: u64, b_prepared: u64) -> u64;
-    fn add(&self, a: u64, b: u64) -> u64;
+    fn mul(&self, a: Self::In, b_prepared: Self::In) -> Self::Out;
+    fn add(&self, a: Self::Out, b: Self::Out) -> Self::Out;
+}
+
+/// The integers: `i64` inputs, sums of products in `i128` (the caller checks that they fit).
+pub struct IntRing;
+
+/// An `i128` as two limbs (least significant first). Its alignment is 8 bytes, so a product
+/// with its exponent takes 24 bytes instead of 32.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Int128([u64; 2]);
+
+impl Int128 {
+    #[inline(always)]
+    pub fn new(v: i128) -> Self {
+        Int128([v as u64, (v >> 64) as u64])
+    }
+    #[inline(always)]
+    pub fn get(self) -> i128 {
+        ((self.0[1] as u128) << 64 | self.0[0] as u128) as i128
+    }
+}
+
+impl Ring for IntRing {
+    type In = i64;
+    type Out = Int128;
+    #[inline(always)]
+    fn prepare(&self, b: i64) -> i64 {
+        b
+    }
+    #[inline(always)]
+    fn mul(&self, a: i64, b: i64) -> Int128 {
+        Int128::new(a as i128 * b as i128)
+    }
+    #[inline(always)]
+    fn add(&self, a: Int128, b: Int128) -> Int128 {
+        Int128::new(a.get() + b.get())
+    }
 }
 
 /// The default NTT prime field.
 pub struct NttRing;
 
 impl Ring for NttRing {
+    type In = u64;
+    type Out = u64;
     #[inline(always)]
     fn prepare(&self, b: u64) -> u64 {
         P1::to_mont(b)
@@ -76,6 +118,8 @@ impl ModRing {
 }
 
 impl Ring for ModRing {
+    type In = u64;
+    type Out = u64;
     #[inline(always)]
     fn prepare(&self, b: u64) -> u64 {
         if self.neg_inv != 0 {
@@ -104,22 +148,30 @@ impl Ring for ModRing {
 }
 
 /// Inputs sorted by increasing packed exponent; the coefficients of `g` are prepared.
-struct Sorted {
+struct Sorted<I> {
     fk: Vec<u64>,
-    fc: Vec<u64>,
+    fc: Vec<I>,
     gk: Vec<u64>,
-    gc: Vec<u64>,
+    gc: Vec<I>,
 }
 
 /// Scratch space of one thread.
-#[derive(Default)]
-struct Scratch {
-    products: Vec<(u64, u64)>,
-    buffer: Vec<(u64, u64)>,
+struct Scratch<O> {
+    products: Vec<(u64, O)>,
+    buffer: Vec<(u64, O)>,
+}
+
+impl<O> Default for Scratch<O> {
+    fn default() -> Self {
+        Scratch {
+            products: Vec::new(),
+            buffer: Vec::new(),
+        }
+    }
 }
 
 /// For every term of `f`, the first index `j` with `f[i] + g[j] >= a`.
-fn window_starts(s: &Sorted, a: u64) -> Vec<u32> {
+fn window_starts<I>(s: &Sorted<I>, a: u64) -> Vec<u32> {
     let mut lo = vec![0u32; s.fk.len()];
     let mut j = s.gk.len();
     for (i, &fk) in s.fk.iter().enumerate() {
@@ -135,7 +187,7 @@ fn window_starts(s: &Sorted, a: u64) -> Vec<u32> {
 ///
 /// Two radix passes on the top 22 bits, then the (few) items that share those bits are put in
 /// order: short runs by insertion, long runs by a comparison sort.
-fn radix_sort(items: &mut Vec<(u64, u64)>, buffer: &mut Vec<(u64, u64)>, bits: u32) {
+fn radix_sort<O: Copy + Default>(items: &mut Vec<(u64, O)>, buffer: &mut Vec<(u64, O)>, bits: u32) {
     if items.len() < 64 {
         items.sort_unstable_by_key(|t| t.0);
         return;
@@ -143,7 +195,7 @@ fn radix_sort(items: &mut Vec<(u64, u64)>, buffer: &mut Vec<(u64, u64)>, bits: u
     const DIGIT: u32 = 11;
     let base = bits.saturating_sub(2 * DIGIT);
     buffer.clear();
-    buffer.resize(items.len(), (0, 0));
+    buffer.resize(items.len(), (0, O::default()));
     for pass in 0..2 {
         let shift = base + pass * DIGIT;
         if shift >= bits {
@@ -201,12 +253,12 @@ fn radix_sort(items: &mut Vec<(u64, u64)>, buffer: &mut Vec<(u64, u64)>, bits: u
 #[allow(clippy::too_many_arguments)]
 fn process_slice<R: Ring>(
     ring: &R,
-    s: &Sorted,
+    s: &Sorted<R::In>,
     lo: &mut [u32],
     a: u64,
     b: u64,
-    scratch: &mut Scratch,
-    mut out: Option<(&mut Vec<u64>, &mut Vec<u64>)>,
+    scratch: &mut Scratch<R::Out>,
+    mut out: Option<(&mut Vec<u64>, &mut Vec<R::Out>)>,
 ) -> (usize, usize) {
     let ng = s.gk.len();
     scratch.products.clear();
@@ -239,7 +291,7 @@ fn process_slice<R: Ring>(
         }
         distinct += 1;
         if let Some((keys, coeffs)) = out.as_mut()
-            && c != 0
+            && c != R::Out::default()
         {
             keys.push(a + off);
             coeffs.push(c);
@@ -248,14 +300,14 @@ fn process_slice<R: Ring>(
     (products, distinct)
 }
 
-fn prepare<R: Ring>(ring: &R, pf: &[u64], cf: &[u64], pg: &[u64], cg: &[u64]) -> Sorted {
+fn prepare<R: Ring>(ring: &R, pf: &[u64], cf: &[R::In], pg: &[u64], cg: &[R::In]) -> Sorted<R::In> {
     // The outer loop of a slice runs over `f`: make it the shorter polynomial.
     let (pf, cf, pg, cg) = if pf.len() <= pg.len() {
         (pf, cf, pg, cg)
     } else {
         (pg, cg, pf, cf)
     };
-    let sorted = |p: &[u64], c: &[u64], prep: bool| -> (Vec<u64>, Vec<u64>) {
+    let sorted = |p: &[u64], c: &[R::In], prep: bool| -> (Vec<u64>, Vec<R::In>) {
         let mut idx: Vec<u32> = (0..p.len() as u32).collect();
         if !p.is_sorted() {
             if p.iter().rev().is_sorted() {
@@ -284,7 +336,7 @@ fn prepare<R: Ring>(ring: &R, pf: &[u64], cf: &[u64], pg: &[u64], cg: &[u64]) ->
 
 /// Slice boundaries (increasing, starting at 0 and ending at `end`) cutting the products into
 /// about `slices` parts of similar size, from the quantiles of random products.
-fn boundaries(s: &Sorted, slices: usize, end: u64, rng: &mut SplitMix) -> Vec<u64> {
+fn boundaries<I>(s: &Sorted<I>, slices: usize, end: u64, rng: &mut SplitMix) -> Vec<u64> {
     let mut cuts = vec![0u64];
     if slices > 1 {
         let per = 64;
@@ -308,7 +360,7 @@ fn boundaries(s: &Sorted, slices: usize, end: u64, rng: &mut SplitMix) -> Vec<u6
 }
 
 /// Products per slice: enough that the per-slice pass over `f` is negligible.
-fn slice_size(s: &Sorted) -> usize {
+fn slice_size<I>(s: &Sorted<I>) -> usize {
     (16 * s.fk.len()).max(1 << 15)
 }
 
@@ -374,11 +426,11 @@ pub fn estimate_terms(
 pub fn mul_classical<R: Ring>(
     ring: &R,
     pf: &[u64],
-    cf: &[u64],
+    cf: &[R::In],
     pg: &[u64],
-    cg: &[u64],
+    cg: &[R::In],
     threads: usize,
-) -> (Vec<u64>, Vec<u64>) {
+) -> (Vec<u64>, Vec<R::Out>) {
     if pf.is_empty() || pg.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -391,7 +443,7 @@ pub fn mul_classical<R: Ring>(
     let threads = threads.clamp(1, count);
     let per_thread = count.div_ceil(threads);
     let (s, cuts) = (&s, &cuts);
-    let pieces: Vec<(Vec<u64>, Vec<u64>)> = crate::par::scope(|scope| {
+    let pieces: Vec<(Vec<u64>, Vec<R::Out>)> = crate::par::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
                 scope.spawn(move || {
@@ -415,7 +467,7 @@ pub fn mul_classical<R: Ring>(
     });
     // Concatenate in decreasing order of exponent.
     let n: usize = pieces.iter().map(|p| p.0.len()).sum();
-    let (mut keys, mut coeffs) = (vec![0u64; n], vec![0u64; n]);
+    let (mut keys, mut coeffs) = (vec![0u64; n], vec![R::Out::default(); n]);
     crate::par::scope(|scope| {
         let (mut krest, mut crest) = (&mut keys[..], &mut coeffs[..]);
         for (k, c) in pieces.iter().rev() {

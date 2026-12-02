@@ -1,7 +1,7 @@
 """Summarize a bench/results/sparsemul_*.csv file: minimum over repetitions, speedup over FLINT.
 
 "sparse" is the output-sensitive method alone, "auto" the automatic choice between it and the
-classical method.
+classical method. Modulus "int" marks integer coefficients (FLINT's fmpz_mpoly_mul).
 
 Usage: python3 analysis/sparsemul_summary.py bench/results/sparsemul_vm.csv
 """
@@ -28,7 +28,7 @@ def main(path):
         key = (modulus, row["family"], row["nvars"], row["k"], row["len_f"], row["len_g"],
                row["len_h"], row["threads"])
         name = row["algorithm"]
-        algo = "flint" if name == "default" else "auto" if name.startswith("auto") else "ours"
+        algo = "flint" if name.startswith("default") else "auto" if name.startswith("auto") else "ours"
         t = float(row["seconds"])
         best.setdefault(key, {})
         best[key][algo] = min(best[key].get(algo, float("inf")), t)
@@ -47,7 +47,7 @@ def main(path):
         flint = v.get("flint")
         ours = v.get("ours")
         auto = v.get("auto")
-        mod = "ntt" if modulus == NTT_PRIME else modulus
+        mod = "ntt" if modulus == NTT_PRIME else "int" if modulus == "0" else modulus
 
         print(f"{mod},{family},{nvars},{k},{threads},{lf},{lh},{ratio:.1f},"
               f"{flint or ''},{ours or ''},{auto or ''},{speedup(flint, ours)},{speedup(flint, auto)}")

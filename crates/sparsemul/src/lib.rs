@@ -3,6 +3,7 @@
 //! See `research/04-sparse-polynomial-multiplication.md` for the background and measurements.
 pub mod classical;
 pub mod field;
+pub mod int;
 pub mod mul;
 pub mod ntt;
 pub mod par;

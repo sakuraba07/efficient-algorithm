@@ -120,7 +120,7 @@ pub enum Error {
 /// the bits of one variable that is too wide for a single group. Every map that is additive or
 /// multiplicative in the exponents (the hash, the value of a monomial at a point) is then one
 /// table lookup per group instead of one operation per variable.
-struct Layout {
+pub(crate) struct Layout {
     bounds: Vec<u64>,
     groups: Vec<Group>,
     /// Total length of the lookup tables of all groups.
@@ -156,11 +156,15 @@ enum GroupKind {
 
 impl Layout {
     fn new(f: &SparsePoly, g: &SparsePoly) -> Result<Self, Error> {
-        let bounds: Vec<u64> = f
-            .max_degrees()
+        Self::from_degrees(&f.max_degrees(), &g.max_degrees())
+    }
+
+    /// Layout for the product of two polynomials with the given largest exponents per variable.
+    pub(crate) fn from_degrees(df: &[u32], dg: &[u32]) -> Result<Self, Error> {
+        let bounds: Vec<u64> = df
             .iter()
-            .zip(g.max_degrees())
-            .map(|(a, b)| *a as u64 + b as u64)
+            .zip(dg)
+            .map(|(a, b)| *a as u64 + *b as u64)
             .collect();
         // Small groups keep the tables in the first-level cache; larger ones waste fewer bits.
         let mut bits = 0;
@@ -273,7 +277,7 @@ impl Layout {
     }
 
     #[inline(always)]
-    fn pack(&self, e: &[u32]) -> u64 {
+    pub(crate) fn pack(&self, e: &[u32]) -> u64 {
         let mut p = 0u64;
         for g in &self.groups {
             let v = match g.kind {
@@ -1035,16 +1039,16 @@ fn check_product<P: Prime>(
 
 /// The product in packed form: exponents (sorted, largest first), coefficients in the default
 /// field and modulo the extra primes.
-struct Packed<const E: usize> {
-    exps: Vec<u64>,
-    coeffs: Vec<u64>,
-    extra: [Vec<u64>; E],
+pub(crate) struct Packed<const E: usize> {
+    pub(crate) exps: Vec<u64>,
+    pub(crate) coeffs: Vec<u64>,
+    pub(crate) extra: [Vec<u64>; E],
 }
 
 /// Core of the multiplication. `pf`, `pg` are packed exponents; `cf`, `cg` the coefficients in the
 /// default field; `xf`, `xg` their images modulo the extra primes.
 #[allow(clippy::too_many_arguments)]
-fn mul_core<const E: usize>(
+pub(crate) fn mul_core<const E: usize>(
     layout: &Layout,
     pf: &[u64],
     pg: &[u64],
@@ -1322,7 +1326,7 @@ fn mul_core<const E: usize>(
 }
 
 /// Unpacks sorted packed exponents into exponent vectors (in parallel).
-fn unpack_exponents(layout: &Layout, packed: &[u64], threads: usize) -> Vec<u32> {
+pub(crate) fn unpack_exponents(layout: &Layout, packed: &[u64], threads: usize) -> Vec<u32> {
     let nvars = layout.bounds.len();
     let mut exps = vec![0u32; packed.len() * nvars];
     let chunk = packed.len().div_ceil(threads.max(1)).max(1);
@@ -1487,7 +1491,7 @@ fn mul_sparse_mod_impl(
 const AUTO_MIN_PRODUCTS: usize = 1 << 20;
 
 /// Chooses between the output-sensitive and the classical method. Returns `true` for the former.
-fn choose_sparse(
+pub(crate) fn choose_sparse(
     pf: &[u64],
     pg: &[u64],
     threshold: f64,
