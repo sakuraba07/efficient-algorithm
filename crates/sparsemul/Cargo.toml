@@ -6,3 +6,4 @@ license = "MIT"
 description = "Output-sensitive sparse polynomial multiplication (additive hashing + cyclic NTT + derivative trick)"
 
 [dependencies]
+rayon = "1.10"

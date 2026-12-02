@@ -5,4 +5,5 @@ pub mod classical;
 pub mod field;
 pub mod mul;
 pub mod ntt;
+pub mod par;
 pub mod poly;

@@ -340,7 +340,7 @@ pub fn estimate_terms(
     };
     let (s_ref, cuts_ref, ring_ref) = (&s, &cuts, &ring);
     let chunk = picks.len().div_ceil(threads.max(1)).max(1);
-    let counts: Vec<(usize, usize)> = std::thread::scope(|scope| {
+    let counts: Vec<(usize, usize)> = crate::par::scope(|scope| {
         let handles: Vec<_> = picks
             .chunks(chunk)
             .map(|part| {
@@ -391,7 +391,7 @@ pub fn mul_classical<R: Ring>(
     let threads = threads.clamp(1, count);
     let per_thread = count.div_ceil(threads);
     let (s, cuts) = (&s, &cuts);
-    let pieces: Vec<(Vec<u64>, Vec<u64>)> = std::thread::scope(|scope| {
+    let pieces: Vec<(Vec<u64>, Vec<u64>)> = crate::par::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
                 scope.spawn(move || {
@@ -416,7 +416,7 @@ pub fn mul_classical<R: Ring>(
     // Concatenate in decreasing order of exponent.
     let n: usize = pieces.iter().map(|p| p.0.len()).sum();
     let (mut keys, mut coeffs) = (vec![0u64; n], vec![0u64; n]);
-    std::thread::scope(|scope| {
+    crate::par::scope(|scope| {
         let (mut krest, mut crest) = (&mut keys[..], &mut coeffs[..]);
         for (k, c) in pieces.iter().rev() {
             let (kd, kr) = krest.split_at_mut(k.len());

@@ -91,7 +91,9 @@ impl SparsePoly {
 
     /// Same as [`SparsePoly::evaluate`], on up to `threads` threads.
     pub fn evaluate_par(&self, point: &[u64], threads: usize) -> u64 {
-        self.evaluate_bounded(point, &self.max_degrees(), threads)
+        crate::par::with_threads(threads, || {
+            self.evaluate_bounded(point, &self.max_degrees(), threads)
+        })
     }
 
     /// Same as [`SparsePoly::evaluate_par`], given an upper bound on the exponent of each variable
@@ -117,7 +119,7 @@ impl SparsePoly {
         let tables = &tables;
         let nvars = self.nvars;
         let chunk = self.len().div_ceil(threads.max(1));
-        let partial: Vec<u64> = std::thread::scope(|scope| {
+        let partial: Vec<u64> = crate::par::scope(|scope| {
             let handles: Vec<_> = self
                 .exps
                 .chunks(chunk * nvars)

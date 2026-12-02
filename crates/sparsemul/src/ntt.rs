@@ -99,6 +99,16 @@ impl<P: Prime> Tables<P> {
         while (n >> (d + 1)) >= BASE_LEN && (terms.len() << (d + 1)) <= n / 8 {
             d += 1;
         }
+        // With several threads, go a little deeper if that gives every thread two blocks: writing
+        // the terms then costs about as much as the level it replaces, but each block is filled
+        // and transformed in one go.
+        while threads > 1
+            && (1usize << d) < 2 * threads
+            && (n >> (d + 1)) > PAR_MIN_LEN
+            && (terms.len() << (d + 1)) <= n / 2
+        {
+            d += 1;
+        }
         if d == 0 {
             for &(pos, val) in terms {
                 let slot = &mut dst[pos as usize];
@@ -353,11 +363,11 @@ fn par_tasks(threads: usize, count: usize, task: impl Fn(usize) + Sync) {
             task(i);
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
+    let work = &work;
+    crate::par::scope(|scope| {
+        for _ in 0..threads {
             scope.spawn(work);
         }
-        work();
     });
 }
 
@@ -398,7 +408,7 @@ fn fill_level<P: Prime>(
     // Powers of w with their Shoup constants, in natural order.
     let mut pw: Vec<(u64, u64)> = Vec::with_capacity(m);
     let w_mont = P::to_mont(w);
-    std::thread::scope(|scope| {
+    crate::par::scope(|scope| {
         for (k, part) in pw.spare_capacity_mut()[..m].chunks_mut(chunk).enumerate() {
             scope.spawn(move || {
                 let mut acc = P::pow(w, (k * chunk) as u64);
@@ -412,7 +422,7 @@ fn fill_level<P: Prime>(
     // SAFETY: the threads above wrote all `m` elements.
     unsafe { pw.set_len(m) };
     let pw = &pw;
-    std::thread::scope(|scope| {
+    crate::par::scope(|scope| {
         for (k, (fpart, ipart)) in fwd
             .chunks_mut(chunk)
             .zip(inv_level.chunks_mut(chunk))

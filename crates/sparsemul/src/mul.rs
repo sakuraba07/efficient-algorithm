@@ -468,7 +468,7 @@ fn pointwise<P: Prime>(
 ) {
     let chunk = a.len().div_ceil(threads.max(1)).max(1);
     match a1 {
-        None => std::thread::scope(|scope| {
+        None => crate::par::scope(|scope| {
             for (a, b) in a.chunks_mut(chunk).zip(b.chunks(chunk)) {
                 scope.spawn(move || {
                     for (x, y) in a.iter_mut().zip(b) {
@@ -477,7 +477,7 @@ fn pointwise<P: Prime>(
                 });
             }
         }),
-        Some(a1) => std::thread::scope(|scope| {
+        Some(a1) => crate::par::scope(|scope| {
             for ((a, a1), (b, b1)) in a
                 .chunks_mut(chunk)
                 .zip(a1.chunks_mut(chunk))
@@ -637,6 +637,9 @@ fn product_table<const E: usize>(
     })
 }
 
+/// A term to remove from a table: (bucket, c, c * p, extra images).
+type Entry<const E: usize> = (u32, u64, u64, [u64; E]);
+
 /// Removes `terms` from a table. With `collect`, returns the buckets it touched that are still
 /// nonzero (without duplicates, as long as `terms` fits in one batch; otherwise a bucket can
 /// appear once per batch, which is harmless).
@@ -649,6 +652,7 @@ fn remove_terms<const E: usize>(
     layout: &Layout,
     threads: usize,
     collect: bool,
+    scratch: &mut Vec<Vec<Vec<Entry<E>>>>,
 ) -> Vec<u32> {
     let n = table.plain.len();
     let log_n = n.trailing_zeros();
@@ -671,37 +675,38 @@ fn remove_terms<const E: usize>(
         return touched;
     }
     let threads = threads.max(1);
-    let part_bits = (log_n - 15).min(10);
+    // Partitions of at most 2^15 buckets, and at least four per thread for an even load.
+    let per_thread_bits = usize::BITS - (4 * threads - 1).leading_zeros();
+    let part_bits = (log_n - 15).max(per_thread_bits).min(10);
     let parts = 1usize << part_bits;
     let shift = log_n - part_bits;
     let parts_per_thread = parts.div_ceil(threads);
     let span = parts_per_thread << shift;
     for batch in terms.chunks(1 << 22) {
         let chunk = batch.len().div_ceil(threads);
-        // (bucket, c, c * p, extra images)
-        type Entry<const E: usize> = (u32, u64, u64, [u64; E]);
-        let buffers: Vec<Vec<Vec<Entry<E>>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .chunks(chunk)
-                .map(|part| {
-                    scope.spawn(move || {
-                        let mut local: Vec<Vec<Entry<E>>> = (0..parts)
-                            .map(|_| Vec::with_capacity(part.len() / parts * 5 / 4 + 16))
-                            .collect();
-                        for t in part {
-                            let i = layout.hash(t.p, r, mask);
-                            local[(i >> shift) as usize].push((i as u32, t.c, mul(t.c, t.p), t.x));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        // The partition buffers are kept between calls: fresh memory for every wave costs
+        // page faults, which do not scale with the number of threads.
+        if scratch.len() < threads {
+            scratch.resize_with(threads, Vec::new);
+        }
+        for local in scratch.iter_mut() {
+            local.resize_with(parts.max(local.len()), Vec::new);
+            local.iter_mut().for_each(Vec::clear);
+        }
+        crate::par::scope(|scope| {
+            for (part, local) in batch.chunks(chunk).zip(scratch.iter_mut()) {
+                scope.spawn(move || {
+                    for t in part {
+                        let i = layout.hash(t.p, r, mask);
+                        local[(i >> shift) as usize].push((i as u32, t.c, mul(t.c, t.p), t.x));
+                    }
+                });
+            }
         });
-        let buffers = &buffers;
+        let buffers: &Vec<Vec<Vec<Entry<E>>>> = scratch;
         let count = n.div_ceil(span);
         let extras = Table::<E>::extra_chunks(&mut table.extra, span, count);
-        let found: Vec<Vec<u32>> = std::thread::scope(|scope| {
+        let found: Vec<Vec<u32>> = crate::par::scope(|scope| {
             let handles: Vec<_> = table
                 .plain
                 .chunks_mut(span)
@@ -767,7 +772,7 @@ fn scan_table<const E: usize>(
     let chunk = n.div_ceil(threads.max(1));
     let (r, mask) = (&table.r, table.mask);
     let extras = Table::<E>::extra_chunks(&mut table.extra, chunk, n.div_ceil(chunk));
-    let parts: Vec<(Vec<Term<E>>, usize)> = std::thread::scope(|scope| {
+    let parts: Vec<(Vec<Term<E>>, usize)> = crate::par::scope(|scope| {
         let handles: Vec<_> = table
             .plain
             .chunks_mut(chunk)
@@ -840,7 +845,7 @@ fn inspect_buckets<const E: usize>(
         threads.max(1)
     };
     let chunk = buckets.len().div_ceil(threads).max(1);
-    let parts: Vec<Vec<Term<E>>> = std::thread::scope(|scope| {
+    let parts: Vec<Vec<Term<E>>> = crate::par::scope(|scope| {
         let handles: Vec<_> = buckets
             .chunks(chunk)
             .map(|part| {
@@ -916,7 +921,7 @@ fn parallel_sort<const E: usize>(known: Vec<Term<E>>, parts: usize) -> Vec<Vec<T
         .collect();
     let splitters = &splitters;
     let chunk = known.len().div_ceil(parts);
-    let local: Vec<Vec<Vec<Term<E>>>> = std::thread::scope(|scope| {
+    let local: Vec<Vec<Vec<Term<E>>>> = crate::par::scope(|scope| {
         let handles: Vec<_> = known
             .chunks(chunk)
             .map(|part| {
@@ -935,7 +940,7 @@ fn parallel_sort<const E: usize>(known: Vec<Term<E>>, parts: usize) -> Vec<Vec<T
     });
     drop(known);
     let local = &local;
-    std::thread::scope(|scope| {
+    crate::par::scope(|scope| {
         let handles: Vec<_> = (0..parts)
             .map(|j| {
                 scope.spawn(move || {
@@ -957,7 +962,7 @@ fn parallel_sort<const E: usize>(known: Vec<Term<E>>, parts: usize) -> Vec<Vec<T
 fn concat_parallel<T: Copy + Default + Send + Sync>(pieces: &[Vec<T>]) -> Vec<T> {
     let total: usize = pieces.iter().map(|p| p.len()).sum();
     let mut out = vec![T::default(); total];
-    std::thread::scope(|scope| {
+    crate::par::scope(|scope| {
         let mut rest = &mut out[..];
         for piece in pieces {
             let (dst, r) = rest.split_at_mut(piece.len());
@@ -982,7 +987,7 @@ fn eval_packed<P: Prime>(
     let tables = layout.power_tables::<P>(point);
     let tables = &tables;
     let chunk = packed.len().div_ceil(threads.max(1));
-    let partial: Vec<u64> = std::thread::scope(|scope| {
+    let partial: Vec<u64> = crate::par::scope(|scope| {
         let handles: Vec<_> = packed
             .chunks(chunk)
             .zip(coeffs.chunks(chunk))
@@ -1079,6 +1084,7 @@ fn mul_core<const E: usize>(
         t3: Tables::new(1, 1),
     };
     let mut tables: Vec<Table<E>> = Vec::new();
+    let mut scratch: Vec<Vec<Vec<Entry<E>>>> = Vec::new();
     let mut known: Vec<Term<E>> = Vec::new();
     let max_len = pf.len().max(pg.len());
     let mut log_n = (usize::BITS - (2 * max_len - 1).leading_zeros()).max(8);
@@ -1118,7 +1124,7 @@ fn mul_core<const E: usize>(
         probing = false;
 
         let t0 = Instant::now();
-        remove_terms(&mut table, &known, layout, threads, false);
+        remove_terms(&mut table, &known, layout, threads, false, &mut scratch);
         stats.t_subtract += t0.elapsed().as_secs_f64();
 
         let t0 = Instant::now();
@@ -1137,7 +1143,7 @@ fn mul_core<const E: usize>(
             // The scan removed what it found from this table only; keep those terms.
             known.extend_from_slice(&found);
             for t in tables.iter_mut() {
-                remove_terms(t, &found, layout, threads, false);
+                remove_terms(t, &found, layout, threads, false, &mut scratch);
             }
             log_n = (log_n + 2).min(MAX_LOG_N);
             continue;
@@ -1161,7 +1167,8 @@ fn mul_core<const E: usize>(
             let upto = if skip_newest { cur } else { tables.len() };
             skip_newest = false;
             for j in 0..upto {
-                let touched = remove_terms(&mut tables[j], &wave, layout, threads, true);
+                let touched =
+                    remove_terms(&mut tables[j], &wave, layout, threads, true, &mut scratch);
                 let (earlier, rest) = tables.split_at(j);
                 next.extend(inspect_buckets(
                     &rest[0], earlier, &touched, layout, threads,
@@ -1172,7 +1179,7 @@ fn mul_core<const E: usize>(
         let recovered = known.len() - before;
         let newest = &tables[cur];
         let chunk = n.div_ceil(threads);
-        let unresolved: usize = std::thread::scope(|scope| {
+        let unresolved: usize = crate::par::scope(|scope| {
             let handles: Vec<_> = newest
                 .plain
                 .chunks(chunk)
@@ -1233,7 +1240,7 @@ fn mul_core<const E: usize>(
     let inv_scale = &inv_scale;
     let sorted = parallel_sort(known, threads);
     type Piece<const E: usize> = (Vec<u64>, Vec<u64>, [Vec<u64>; E]);
-    let pieces: Vec<Piece<E>> = std::thread::scope(|scope| {
+    let pieces: Vec<Piece<E>> = crate::par::scope(|scope| {
         let handles: Vec<_> = sorted
             .iter()
             .map(|part| {
@@ -1313,7 +1320,7 @@ fn unpack_exponents(layout: &Layout, packed: &[u64], threads: usize) -> Vec<u32>
     let nvars = layout.bounds.len();
     let mut exps = vec![0u32; packed.len() * nvars];
     let chunk = packed.len().div_ceil(threads.max(1)).max(1);
-    std::thread::scope(|scope| {
+    crate::par::scope(|scope| {
         for (dst, src) in exps.chunks_mut(chunk * nvars).zip(packed.chunks(chunk)) {
             scope.spawn(move || {
                 for (out, &p) in dst.chunks_exact_mut(nvars).zip(src) {
@@ -1328,6 +1335,14 @@ fn unpack_exponents(layout: &Layout, packed: &[u64], threads: usize) -> Vec<u32>
 /// Product of two sparse polynomials over the default field (coefficients modulo [`Q`]; terms
 /// sorted lexicographically, largest first).
 pub fn mul_sparse(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
+    crate::par::with_threads(opts.threads, || mul_sparse_impl(f, g, opts))
+}
+
+fn mul_sparse_impl(
     f: &SparsePoly,
     g: &SparsePoly,
     opts: &Options,
@@ -1378,6 +1393,15 @@ pub fn mul_sparse(
 /// reduced modulo `p`: the integer coefficients are below `min(#f, #g) * (p - 1)^2`, which must be
 /// below the product of the primes (about `2^124` for two, `2^186` for three).
 pub fn mul_sparse_mod(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    p: u64,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
+    crate::par::with_threads(opts.threads, || mul_sparse_mod_impl(f, g, p, opts))
+}
+
+fn mul_sparse_mod_impl(
     f: &SparsePoly,
     g: &SparsePoly,
     p: u64,
@@ -1484,6 +1508,14 @@ pub fn mul_auto(
     g: &SparsePoly,
     opts: &Options,
 ) -> Result<(SparsePoly, Stats), Error> {
+    crate::par::with_threads(opts.threads, || mul_auto_impl(f, g, opts))
+}
+
+fn mul_auto_impl(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
     assert_eq!(f.nvars, g.nvars);
     let nvars = f.nvars;
     let mut stats = Stats::default();
@@ -1525,6 +1557,15 @@ pub fn mul_auto(
 
 /// [`mul_auto`] for coefficients modulo an arbitrary `p` (see [`mul_sparse_mod`]).
 pub fn mul_auto_mod(
+    f: &SparsePoly,
+    g: &SparsePoly,
+    p: u64,
+    opts: &Options,
+) -> Result<(SparsePoly, Stats), Error> {
+    crate::par::with_threads(opts.threads, || mul_auto_mod_impl(f, g, p, opts))
+}
+
+fn mul_auto_mod_impl(
     f: &SparsePoly,
     g: &SparsePoly,
     p: u64,
@@ -1585,7 +1626,7 @@ fn crt_reduce<const E: usize>(c1: &[u64], extra: [&[u64]; E], p: u64, threads: u
     let pp = p as u128;
     let mut out = vec![0u64; c1.len()];
     let chunk = c1.len().div_ceil(threads.max(1)).max(1);
-    std::thread::scope(|scope| {
+    crate::par::scope(|scope| {
         for (t, dst) in out.chunks_mut(chunk).enumerate() {
             scope.spawn(move || {
                 let lo = t * chunk;
