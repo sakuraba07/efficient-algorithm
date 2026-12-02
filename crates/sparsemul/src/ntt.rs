@@ -118,8 +118,9 @@ impl<P: Prime> Tables<P> {
         }
         let powers = &powers;
         let base = Shared(dst.as_mut_ptr());
-        // With enough blocks per thread, each block is filled and transformed in one go.
-        let direct = threads <= 1 || blocks >= 4 * threads || block_len <= PAR_MIN_LEN;
+        // With enough blocks per thread, each block is filled and transformed in one go (while
+        // it is in cache); the load is then even up to one block per thread.
+        let direct = threads <= 1 || blocks >= 2 * threads || block_len <= PAR_MIN_LEN;
         par_tasks(threads, blocks, |i| {
             // SAFETY: task `i` is the only one touching block `i`, and `dst` is borrowed mutably
             // for the whole call.
@@ -279,15 +280,10 @@ impl<P: Prime> Tables<P> {
             }
             return;
         }
-        let k = TOP_LEVELS.min((n / BASE_LEN).trailing_zeros());
-        let sub_len = n >> k;
-        {
-            let mut segs: Vec<&mut [u64]> = a.chunks_exact_mut(sub_len).collect();
-            self.fwd_cols(&mut segs, node, k);
-        }
-        for (i, block) in a.chunks_exact_mut(sub_len).enumerate() {
-            self.fwd_rec(block, (node << k) + i);
-        }
+        fwd_block::<P>(a, self.fwd[node]);
+        let (lo, hi) = a.split_at_mut(n / 2);
+        self.fwd_rec(lo, 2 * node);
+        self.fwd_rec(hi, 2 * node + 1);
     }
 
     /// Inverse transform in place, including the division by the length. Input below `2Q` in the

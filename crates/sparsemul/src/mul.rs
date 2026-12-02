@@ -123,6 +123,10 @@ struct Layout {
     groups: Vec<Group>,
     /// Total length of the lookup tables of all groups.
     table_len: usize,
+    /// Every group holds exactly one whole variable.
+    one_per_group: bool,
+    /// Mixed radix digits of every value of every group of several variables.
+    digits: Vec<u16>,
     /// Packed exponents are below this value.
     limit: u64,
 }
@@ -134,6 +138,8 @@ struct Group {
     size: u64,
     /// Offset of the group's lookup table.
     off: usize,
+    /// Offset of the group's digits in `Layout::digits` (groups of several variables).
+    digit_off: usize,
     kind: GroupKind,
 }
 
@@ -213,24 +219,48 @@ impl Layout {
         let total: u32 = kinds.iter().map(|g| g.1).sum();
         let mut shift = total;
         let mut off = 0usize;
+        let mut digits: Vec<u16> = Vec::new();
         let groups = kinds
             .into_iter()
             .map(|(kind, bits, size)| {
                 shift -= bits;
+                let digit_off = digits.len();
+                if let GroupKind::Vars { first, count } = kind
+                    && count > 1
+                {
+                    for v in 0..size {
+                        let at = digits.len();
+                        digits.resize(at + count, 0);
+                        let mut rem = v;
+                        for j in (first..first + count).rev() {
+                            digits[at + j - first] = (rem % (bounds[j] + 1)) as u16;
+                            rem /= bounds[j] + 1;
+                        }
+                    }
+                }
                 let group = Group {
                     shift,
                     mask: (1u64 << bits) - 1,
                     size,
                     off,
+                    digit_off,
                     kind,
                 };
                 off += 1 << bits;
                 group
             })
             .collect();
+        let groups: Vec<Group> = groups;
+        let one_per_group = groups.len() == bounds.len()
+            && groups
+                .iter()
+                .enumerate()
+                .all(|(j, g)| matches!(g.kind, GroupKind::Vars { first, count: 1 } if first == j));
         Layout {
             bounds,
             groups,
+            one_per_group,
+            digits,
             table_len: off,
             limit: 1 << total,
         }
@@ -254,16 +284,28 @@ impl Layout {
     /// Writes the exponent vector of a packed exponent to `out`.
     #[inline(always)]
     fn unpack(&self, p: u64, out: &mut [u32]) {
+        if self.one_per_group {
+            // One group per variable, in order.
+            for (o, g) in out.iter_mut().zip(&self.groups) {
+                *o = ((p >> g.shift) & g.mask) as u32;
+            }
+            return;
+        }
         out.fill(0);
         for g in &self.groups {
             let v = (p >> g.shift) & g.mask;
             match g.kind {
                 GroupKind::Vars { first, count } => {
-                    let mut rem = v as u32;
-                    for j in (first..first + count).rev() {
-                        let radix = self.bounds[j] as u32 + 1;
-                        out[j] = rem % radix;
-                        rem /= radix;
+                    if count == 1 {
+                        out[first] = v as u32;
+                    } else {
+                        let at = g.digit_off + v as usize * count;
+                        for (o, d) in out[first..first + count]
+                            .iter_mut()
+                            .zip(&self.digits[at..at + count])
+                        {
+                            *o = *d as u32;
+                        }
                     }
                 }
                 GroupKind::Slice { var, off } => out[var] |= (v as u32) << off,
