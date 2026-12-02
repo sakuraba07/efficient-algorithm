@@ -90,6 +90,8 @@ pub struct Stats {
     pub t_crt: f64,
     pub t_estimate: f64,
     pub t_classical: f64,
+    /// Time to unpack the exponents of the result (classical method; included in `t_classical`).
+    pub t_unpack: f64,
     /// Set by [`mul_auto`]: the method used and the estimated number of terms of the product.
     pub method: &'static str,
     pub estimated_terms: f64,
@@ -125,6 +127,8 @@ struct Layout {
     table_len: usize,
     /// Every group holds exactly one whole variable.
     one_per_group: bool,
+    /// Shift and mask of every group (used when `one_per_group`).
+    fields: Vec<(u32, u64)>,
     /// Mixed radix digits of every value of every group of several variables.
     digits: Vec<u16>,
     /// Packed exponents are below this value.
@@ -256,10 +260,12 @@ impl Layout {
                 .iter()
                 .enumerate()
                 .all(|(j, g)| matches!(g.kind, GroupKind::Vars { first, count: 1 } if first == j));
+        let fields = groups.iter().map(|g| (g.shift, g.mask)).collect();
         Layout {
             bounds,
             groups,
             one_per_group,
+            fields,
             digits,
             table_len: off,
             limit: 1 << total,
@@ -285,9 +291,9 @@ impl Layout {
     #[inline(always)]
     fn unpack(&self, p: u64, out: &mut [u32]) {
         if self.one_per_group {
-            // One group per variable, in order.
-            for (o, g) in out.iter_mut().zip(&self.groups) {
-                *o = ((p >> g.shift) & g.mask) as u32;
+            // One group per variable, in order: plain shifts and masks.
+            for (o, &(shift, mask)) in out.iter_mut().zip(&self.fields) {
+                *o = ((p >> shift) & mask) as u32;
             }
             return;
         }
@@ -1542,7 +1548,9 @@ fn mul_auto_impl(
     let t0 = Instant::now();
     let threads = opts.threads.max(1);
     let (packed, coeffs) = mul_classical(&NttRing, &pf, &f.coeffs, &pg, &g.coeffs, threads);
+    let t1 = Instant::now();
     let exps = unpack_exponents(&layout, &packed, threads);
+    stats.t_unpack += t1.elapsed().as_secs_f64();
     stats.t_classical += t0.elapsed().as_secs_f64();
     stats.method = "classical";
     Ok((
@@ -1602,7 +1610,9 @@ fn mul_auto_mod_impl(
     let threads = opts.threads.max(1);
     let ring = ModRing::new(p);
     let (packed, coeffs) = mul_classical(&ring, &pf, &f.coeffs, &pg, &g.coeffs, threads);
+    let t1 = Instant::now();
     let exps = unpack_exponents(&layout, &packed, threads);
+    stats.t_unpack += t1.elapsed().as_secs_f64();
     stats.t_classical += t0.elapsed().as_secs_f64();
     stats.method = "classical";
     Ok((

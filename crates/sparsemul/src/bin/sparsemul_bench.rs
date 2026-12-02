@@ -99,12 +99,13 @@ fn main() {
             })
             .collect();
         println!(
-            "# method {} est_terms {:.0} estimate {:.3} classical {:.3} scale {:.3} tables {:.3} extra {:.3} crt {:.3} fill {:.3} fwd {:.3} pointwise {:.3} inv {:.3} subtract {:.3} \
+            "# method {} est_terms {:.0} estimate {:.3} classical {:.3} unpack {:.3} scale {:.3} tables {:.3} extra {:.3} crt {:.3} fill {:.3} fwd {:.3} pointwise {:.3} inv {:.3} subtract {:.3} \
              scan {:.3} peel {:.3} sort {:.3} verify {:.3} | rounds {}",
             st.method,
             st.estimated_terms,
             st.t_estimate,
             st.t_classical,
+            st.t_unpack,
             st.t_scale,
             st.t_tables,
             st.t_extra,
