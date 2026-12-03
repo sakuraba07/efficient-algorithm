@@ -1,0 +1,74 @@
+# catalogue: https://fmm.univ-lille.fr/ front page, fetched 2026-12-03, version afc644b3ee31a680591277ce5afd55a1a233f1bb
+# timings: bench/results/rect_gemm_floor_vm.csv (NixOS VM, reference values), n = 16384
+# 5426 formats read from the catalogue
+
+inner_split,best_rho,rho_over_b,scheme,reference
+2,1.516,0.758,<32x2x32:1552>,Hopcroft and Kerr 1971
+3,2.133,0.711,<30x3x30:1920>,17 <1x5x6:30> + 30 <2x5x6:47>
+4,2.454,0.614,<30x4x30:2209>,<2x5x6:47> (x) <2x6x5:47>
+5,3.154,0.631,<30x5x30:2839>,17 <2x5x6:47> + 30 <3x5x6:68>
+6,3.481,0.580,<18x6x30:1880>,<2x6x5:47> (x) <3x3x6:40>
+7,4.229,0.604,<32x7x32:4330>,10 <3x8x8:145> + 16 <4x8x8:180>
+8,4.553,0.569,<32x8x32:4662>,<2x2x2:7> (x) <4x16x16:666>
+9,4.938,0.549,<18x9x18:1600>,<3x3x6:40> (x) <3x6x3:40>
+10,5.652,0.565,<30x10x32:5426>,(<5x6x8:170> - 27) (x) <2x5x4:32>+<2x5x12:94>+12<2x5x8:63>
+11,6.329,0.575,<28x11x30:5316>,12 <3x5x7:79> + 42 <4x5x7:104>
+12,6.389,0.532,<24x12x30:4600>,<3x6x3:40> (x) <4x4x10:115>
+13,7.332,0.564,<32x13x32:7508>,3 <6x16x16:972> + 4 <7x16x16:1148>
+14,7.652,0.547,<32x14x32:7836>,3 <6x16x16:972> + 4 <8x16x16:1230>
+15,7.911,0.527,<30x15x30:7120>,<3x3x6:40> (x) <5x10x5:178>
+16,8.408,0.526,<32x16x32:8610>,<2x2x2:7> (x) <8x16x16:1230>
+17,8.994,0.529,<32x17x32:9210>,3 <8x16x16:1230> + 4 <9x16x16:1380>
+18,9.355,0.520,<18x18x18:3031>,Khoruzhii, Gel&szlig; and Pokutta 2026
+19,9.985,0.526,<20x19x20:3994>,Proj(
+20,9.985,0.499,<20x20x20:3994>,Khoruzhii, Gel&szlig; and Pokutta 2026
+21,10.622,0.506,<22x21x22:5141>,Proj(
+22,10.622,0.483,<22x22x22:5141>,Khoruzhii, Gel&szlig; and Pokutta 2026
+23,11.264,0.490,<24x23x24:6488>,Proj(
+24,11.264,0.469,<24x24x24:6488>,Khoruzhii, Gel&szlig; and Pokutta 2026
+25,11.910,0.476,<26x25x26:8051>,Proj(
+26,11.910,0.458,<26x26x26:8051>,Khoruzhii, Gel&szlig; and Pokutta 2026
+27,12.559,0.465,<28x27x28:9846>,Proj(
+28,12.559,0.449,<28x28x28:9846>,Khoruzhii, Gel&szlig; and Pokutta 2026
+29,13.210,0.456,<30x29x30:11889>,Proj(
+30,13.210,0.440,<30x30x30:11889>,Khoruzhii, Gel&szlig; and Pokutta 2026
+31,13.863,0.447,<32x31x32:14196>,Proj(
+32,13.863,0.433,<32x32x32:14196>,Khoruzhii, Gel&szlig; and Pokutta 2026
+
+# threads 1: pass 0.176 ns per output element
+k,dgemm_ns,one_level_best_ratio,one_level_scheme,recursive_ratio,recursive_plan
+32,1.724,1.085,<32x2x32:1552>,1.000,dgemm
+64,2.962,0.913,<32x2x32:1552>,0.913,<32x2x32:1552> dgemm
+128,5.517,0.813,<30x4x30:2209>,0.759,<32x2x32:1552> <32x2x32:1552> dgemm
+181,7.627,0.753,<30x4x30:2209>,0.697,<32x2x32:1552> <32x2x32:1552> <32x2x32:1552> dgemm
+256,10.612,0.709,<30x4x30:2209>,0.607,<32x2x32:1552> <32x2x32:1552> <32x2x32:1552> dgemm
+512,21.067,0.651,<18x6x30:1880>,0.468,<32x2x32:1552> <32x2x32:1552> <32x2x32:1552> <32x2x32:1552> dgemm
+1024,42.123,0.597,<18x9x18:1600>,0.357,<32x2x32:1552> <32x2x32:1552> <32x2x32:1552> <32x2x32:1552> <32x2x32:1552> dgemm
+# break-even rho for an inner split b at k = 128 and 256:
+#   b=2: 1.81 1.89   best known rho 1.52
+#   b=3: 2.46 2.70   best known rho 2.13
+#   b=4: 3.00 3.44   best known rho 2.45
+#   b=5: 3.39 4.08   best known rho 3.15
+#   b=6: 3.71 4.66   best known rho 3.48
+#   b=8: 4.22 5.68   best known rho 4.55
+#   b=12: 4.65 7.04   best known rho 6.39
+#   b=16: 4.91 7.99   best known rho 8.41
+
+# threads 6: pass 0.098 ns per output element
+k,dgemm_ns,one_level_best_ratio,one_level_scheme,recursive_ratio,recursive_plan
+32,0.417,1.393,<32x2x32:1552>,1.000,dgemm
+64,0.618,1.104,<32x2x32:1552>,1.000,dgemm
+128,1.065,0.927,<32x2x32:1552>,0.927,<32x2x32:1552> dgemm
+181,1.450,0.874,<32x2x32:1552>,0.874,<32x2x32:1552> dgemm
+256,1.996,0.831,<30x4x30:2209>,0.775,<32x2x32:1552> <32x2x32:1552> dgemm
+512,3.875,0.711,<30x4x30:2209>,0.618,<32x2x32:1552> <32x2x32:1552> <32x2x32:1552> dgemm
+1024,7.735,0.650,<18x6x30:1880>,0.476,<32x2x32:1552> <32x2x32:1552> <32x2x32:1552> <32x2x32:1552> dgemm
+# break-even rho for an inner split b at k = 128 and 256:
+#   b=2: 1.62 1.80   best known rho 1.52
+#   b=3: 2.00 2.42   best known rho 2.13
+#   b=4: 2.26 2.92   best known rho 2.45
+#   b=5: 2.38 3.29   best known rho 3.15
+#   b=6: 2.47 3.60   best known rho 3.48
+#   b=8: 2.60 4.07   best known rho 4.55
+#   b=12: 2.60 4.45   best known rho 6.39
+#   b=16: 2.61 4.67   best known rho 8.41
