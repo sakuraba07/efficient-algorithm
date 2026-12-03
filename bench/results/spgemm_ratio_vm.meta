@@ -3,4 +3,5 @@ machine: Linux 6.18.64 aarch64, NixOS VM on M1 Pro, 6 cores, 15 GB (reference va
 python 3.14.10 scipy 1.18.1 numpy 2.5.4
 script: analysis/spgemm/compression.py, 1 run, 1 thread (scipy csr @ csr; OPENBLAS_NUM_THREADS=1)
 matrices: SuiteSparse Matrix Collection (Matrix Market archives), squared as 0/1 patterns
-dgemm reference: numpy a@b, n=2000, 1 thread: 0.0078 ns per multiply-add
+dgemm reference: numpy a@b, n=2000: 0.0078 ns per multiply-add was measured with 6 threads (thread limit not applied);
+  1 thread is 0.041 ns (corrected 2026-12-03, see rect_gemm_floor_vm.csv)

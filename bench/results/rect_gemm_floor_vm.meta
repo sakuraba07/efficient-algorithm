@@ -1,0 +1,5 @@
+date: 2026-12-03
+machine: Linux 6.18.64 aarch64, NixOS VM on M1 Pro, 6 cores, 15 GB (reference values)
+python 3.14.10 numpy 2.5.4 scipy 1.18.1, BLAS: OpenBLAS (nixpkgs blas-3 wrapper)
+script: analysis/barrier/rect_gemm_floor.py, minimum of 3 runs, threads 1 and 6 (OPENBLAS_NUM_THREADS, OMP_NUM_THREADS)
+fill is numpy (always one thread); scal, axpy and dgemm go through BLAS
