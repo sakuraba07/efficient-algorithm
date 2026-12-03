@@ -1,0 +1,352 @@
+
+=== coefficients ntt, 1 thread(s) ===
+FLINT heap, T = a*P: FAIL, worst held-out error 6.55x, full fit: a 10.2 ns
+    pearce5-12     predicted/measured 0.78
+    pearce5-16     predicted/measured 1.05
+    pow6-14        predicted/measured 1.74
+    pow8-8         predicted/measured 2.41
+    pow8-10        predicted/measured 1.88
+    pow10-8        predicted/measured 1.44
+    pow12-6        predicted/measured 1.65
+    pow16-4        predicted/measured 1.53
+    rand8-12       predicted/measured 0.28
+    rand8-40       predicted/measured 0.15
+FLINT heap, T = a*P + b*t: FAIL, worst held-out error 3.65x, full fit: a 6.33 ns, b 65.7 ns
+    pearce5-12     predicted/measured 1.40
+    pearce5-16     predicted/measured 1.13
+    pow6-14        predicted/measured 1.03
+    pow8-8         predicted/measured 1.54
+    pow8-10        predicted/measured 1.14
+    pow10-8        predicted/measured 0.86
+    pow12-6        predicted/measured 1.06
+    pow16-4        predicted/measured 1.23
+    rand8-12       predicted/measured 0.27
+    rand8-40       predicted/measured 1.62
+FLINT array, T = a*P + b*box: only 2 inputs, not testable
+output-sensitive, T = c*t: PASS, worst held-out error 1.16x, full fit: c 273 ns
+    pearce5-12     predicted/measured 0.89
+    pearce5-16     predicted/measured 0.86
+    pow4-20        predicted/measured 1.07
+    pow4-30        predicted/measured 1.05
+    pow6-14        predicted/measured 1.08
+    pow8-8         predicted/measured 1.04
+    pow8-10        predicted/measured 1.00
+    pow10-8        predicted/measured 0.96
+    pow12-6        predicted/measured 0.99
+    pow16-4        predicted/measured 1.09
+    rand8-12       predicted/measured 1.10
+    rand8-40       predicted/measured 0.90
+output-sensitive, T = c*t + fixed: PASS, worst held-out error 1.16x, full fit: c 273 ns, fixed 3.91e-07 ns
+    pearce5-12     predicted/measured 0.89
+    pearce5-16     predicted/measured 0.86
+    pow4-20        predicted/measured 1.07
+    pow4-30        predicted/measured 1.05
+    pow6-14        predicted/measured 1.08
+    pow8-8         predicted/measured 1.04
+    pow8-10        predicted/measured 1.00
+    pow10-8        predicted/measured 0.96
+    pow12-6        predicted/measured 0.99
+    pow16-4        predicted/measured 1.09
+    rand8-12       predicted/measured 1.10
+    rand8-40       predicted/measured 0.90
+classical (ours), T = a*P + b*t: FAIL, worst held-out error 3.21x, full fit: a 7.13 ns, b 21 ns
+    pearce5-12     predicted/measured 1.34
+    pearce5-16     predicted/measured 1.15
+    rand8-12       predicted/measured 0.66
+    rand8-40       predicted/measured 0.31
+break-even collision ratio against FLINT's heap (full fit): 32.7
+held-out prediction of the speedup of the output-sensitive method:
+    pow6-14        R  1117.1  predicted  26.19  measured  27.32  ratio 0.96
+    pow8-10        R   616.1  predicted  14.91  measured  13.15  ratio 1.13
+    pow10-8        R   360.5  predicted   8.40  measured   9.38  ratio 0.90
+    pow8-8         R   225.2  predicted   5.87  measured   3.97  ratio 1.48
+    pow12-6        R   127.4  predicted   3.23  measured   3.02  ratio 1.07
+    pow16-4        R    31.9  predicted   1.00  measured   0.88  ratio 1.13
+    rand8-12       R    16.8  predicted   0.54  measured   2.17  ratio 0.25
+    pearce5-16     R    14.6  predicted   0.60  measured   0.46  ratio 1.31
+    pearce5-12     R     6.6  predicted   0.44  measured   0.28  ratio 1.57
+    rand8-40       R     1.1  predicted   0.36  measured   0.20  ratio 1.79
+    winner predicted correctly: 9 of 10
+
+=== coefficients ntt, 6 thread(s) ===
+FLINT heap, T = a*P: FAIL, worst held-out error 7.66x, full fit: a 2.1 ns
+    pearce5-12     predicted/measured 0.80
+    pearce5-16     predicted/measured 1.10
+    pow6-14        predicted/measured 1.75
+    pow8-8         predicted/measured 2.32
+    pow8-10        predicted/measured 1.82
+    pow10-8        predicted/measured 1.52
+    pow12-6        predicted/measured 1.78
+    pow16-4        predicted/measured 1.51
+    rand8-12       predicted/measured 0.29
+    rand8-40       predicted/measured 0.13
+FLINT heap, T = a*P + b*t: FAIL, worst held-out error 3.49x, full fit: a 1.26 ns, b 14.7 ns
+    pearce5-12     predicted/measured 1.51
+    pearce5-16     predicted/measured 1.20
+    pow6-14        predicted/measured 1.00
+    pow8-8         predicted/measured 1.43
+    pow8-10        predicted/measured 1.06
+    pow10-8        predicted/measured 0.88
+    pow12-6        predicted/measured 1.12
+    pow16-4        predicted/measured 1.21
+    rand8-12       predicted/measured 0.29
+    rand8-40       predicted/measured 1.36
+FLINT array, T = a*P + b*box: only 2 inputs, not testable
+output-sensitive, T = c*t: PASS, worst held-out error 1.82x, full fit: c 80.5 ns
+    pearce5-12     predicted/measured 1.00
+    pearce5-16     predicted/measured 1.05
+    pow4-20        predicted/measured 0.55
+    pow4-30        predicted/measured 0.77
+    pow6-14        predicted/measured 1.06
+    pow8-8         predicted/measured 0.97
+    pow8-10        predicted/measured 1.17
+    pow10-8        predicted/measured 1.17
+    pow12-6        predicted/measured 1.14
+    pow16-4        predicted/measured 1.02
+    rand8-12       predicted/measured 1.29
+    rand8-40       predicted/measured 1.07
+output-sensitive, T = c*t + fixed: PASS, worst held-out error 1.21x, full fit: c 71 ns, fixed 9.62e+06 ns
+    pearce5-12     predicted/measured 0.89
+    pearce5-16     predicted/measured 0.91
+    pow4-20        predicted/measured 1.11
+    pow4-30        predicted/measured 0.83
+    pow6-14        predicted/measured 1.03
+    pow8-8         predicted/measured 1.02
+    pow8-10        predicted/measured 1.07
+    pow10-8        predicted/measured 1.05
+    pow12-6        predicted/measured 1.05
+    pow16-4        predicted/measured 1.07
+    rand8-12       predicted/measured 1.17
+    rand8-40       predicted/measured 0.95
+classical (ours), T = a*P + b*t: FAIL, worst held-out error 3.14x, full fit: a 1.71 ns, b 5.03 ns
+    pearce5-12     predicted/measured 1.26
+    pearce5-16     predicted/measured 1.00
+    rand8-12       predicted/measured 0.81
+    rand8-40       predicted/measured 0.32
+break-even collision ratio against FLINT's heap (full fit): 52.4
+held-out prediction of the speedup of the output-sensitive method:
+    pow6-14        R  1117.1  predicted  17.54  measured  18.54  ratio 0.95
+    pow8-10        R   616.1  predicted   9.78  measured  10.76  ratio 0.91
+    pow10-8        R   360.5  predicted   5.60  measured   7.43  ratio 0.75
+    pow8-8         R   225.2  predicted   3.94  measured   2.67  ratio 1.48
+    pow12-6        R   127.4  predicted   2.18  measured   2.23  ratio 0.98
+    pow16-4        R    31.9  predicted   0.69  measured   0.58  ratio 1.18
+    rand8-12       R    16.8  predicted   0.38  measured   1.70  ratio 0.22
+    pearce5-16     R    14.6  predicted   0.42  measured   0.36  ratio 1.15
+    pearce5-12     R     6.6  predicted   0.32  measured   0.21  ratio 1.52
+    rand8-40       R     1.1  predicted   0.24  measured   0.18  ratio 1.27
+    winner predicted correctly: 9 of 10
+
+=== coefficients 2^61-1, 1 thread(s) ===
+FLINT heap, T = a*P: FAIL, worst held-out error 4.37x, full fit: a 9.45 ns
+    pearce5-12     predicted/measured 0.70
+    pow6-14        predicted/measured 1.65
+    pow8-10        predicted/measured 1.80
+    pow10-8        predicted/measured 1.35
+    pow12-6        predicted/measured 1.56
+    rand8-12       predicted/measured 0.23
+FLINT heap, T = a*P + b*t: FAIL, worst held-out error 5.25x, full fit: a 6.6 ns, b 109 ns
+    pearce5-12     predicted/measured 5.25
+    pow6-14        predicted/measured 1.11
+    pow8-10        predicted/measured 1.25
+    pow10-8        predicted/measured 0.92
+    pow12-6        predicted/measured 1.19
+    rand8-12       predicted/measured 0.27
+FLINT array, T = a*P + b*box: only 1 inputs, not testable
+output-sensitive, T = c*t: PASS, worst held-out error 1.18x, full fit: c 511 ns
+    pearce5-12     predicted/measured 0.85
+    pow4-30        predicted/measured 1.01
+    pow6-14        predicted/measured 1.07
+    pow8-10        predicted/measured 1.00
+    pow10-8        predicted/measured 0.97
+    pow12-6        predicted/measured 1.02
+    rand8-12       predicted/measured 1.09
+output-sensitive, T = c*t + fixed: PASS, worst held-out error 1.18x, full fit: c 511 ns, fixed 5.58e-06 ns
+    pearce5-12     predicted/measured 0.85
+    pow4-30        predicted/measured 1.01
+    pow6-14        predicted/measured 1.07
+    pow8-10        predicted/measured 1.00
+    pow10-8        predicted/measured 0.97
+    pow12-6        predicted/measured 1.02
+    rand8-12       predicted/measured 1.09
+classical (ours), T = a*P + b*t: only 2 inputs, not testable
+break-even collision ratio against FLINT's heap (full fit): 60.9
+held-out prediction of the speedup of the output-sensitive method:
+    pow6-14        R  1117.1  predicted  14.96  measured  14.45  ratio 1.04
+    pow8-10        R   616.1  predicted   8.70  measured   7.00  ratio 1.24
+    pow10-8        R   360.5  predicted   4.77  measured   5.06  ratio 0.94
+    pow12-6        R   127.4  predicted   1.92  measured   1.65  ratio 1.16
+    rand8-12       R    16.8  predicted   0.29  measured   1.15  ratio 0.25
+    pearce5-12     R     6.6  predicted   0.88  measured   0.14  ratio 6.18
+    winner predicted correctly: 5 of 6
+
+=== coefficients 2^61-1, 6 thread(s) ===
+FLINT heap, T = a*P: FAIL, worst held-out error 4.34x, full fit: a 1.9 ns
+    pearce5-12     predicted/measured 0.69
+    pow6-14        predicted/measured 1.62
+    pow8-10        predicted/measured 1.69
+    pow10-8        predicted/measured 1.39
+    pow12-6        predicted/measured 1.65
+    rand8-12       predicted/measured 0.23
+FLINT heap, T = a*P + b*t: FAIL, worst held-out error 5.05x, full fit: a 1.32 ns, b 22 ns
+    pearce5-12     predicted/measured 5.05
+    pow6-14        predicted/measured 1.09
+    pow8-10        predicted/measured 1.16
+    pow10-8        predicted/measured 0.95
+    pow12-6        predicted/measured 1.26
+    rand8-12       predicted/measured 0.28
+FLINT array, T = a*P + b*box: only 1 inputs, not testable
+output-sensitive, T = c*t: PASS, worst held-out error 1.33x, full fit: c 142 ns
+    pearce5-12     predicted/measured 0.89
+    pow4-30        predicted/measured 0.75
+    pow6-14        predicted/measured 0.99
+    pow8-10        predicted/measured 1.07
+    pow10-8        predicted/measured 1.07
+    pow12-6        predicted/measured 1.11
+    rand8-12       predicted/measured 1.20
+output-sensitive, T = c*t + fixed: PASS, worst held-out error 1.25x, full fit: c 127 ns, fixed 3.07e+07 ns
+    pearce5-12     predicted/measured 0.80
+    pow4-30        predicted/measured 0.81
+    pow6-14        predicted/measured 1.05
+    pow8-10        predicted/measured 1.03
+    pow10-8        predicted/measured 0.99
+    pow12-6        predicted/measured 1.07
+    rand8-12       predicted/measured 1.12
+classical (ours), T = a*P + b*t: only 2 inputs, not testable
+break-even collision ratio against FLINT's heap (full fit): 90.9
+held-out prediction of the speedup of the output-sensitive method:
+    pow6-14        R  1117.1  predicted  10.83  measured   9.83  ratio 1.10
+    pow8-10        R   616.1  predicted   6.08  measured   5.62  ratio 1.08
+    pow10-8        R   360.5  predicted   3.42  measured   3.87  ratio 0.88
+    pow12-6        R   127.4  predicted   1.38  measured   1.22  ratio 1.14
+    rand8-12       R    16.8  predicted   0.20  measured   0.89  ratio 0.23
+    pearce5-12     R     6.6  predicted   0.61  measured   0.11  ratio 5.68
+    winner predicted correctly: 6 of 6
+
+=== coefficients int, 1 thread(s) ===
+FLINT heap, T = a*P: FAIL, worst held-out error 6.13x, full fit: a 11.7 ns
+    pearce5-12     predicted/measured 0.82
+    pearce5-16     predicted/measured 1.10
+    pow6-14        predicted/measured 2.02
+    pow8-10        predicted/measured 2.16
+    pow10-8        predicted/measured 1.61
+    pow12-6        predicted/measured 1.83
+    pow16-4        predicted/measured 1.69
+    rand8-12       predicted/measured 0.31
+    rand8-40       predicted/measured 0.16
+FLINT heap, T = a*P + b*t: FAIL, worst held-out error 3.43x, full fit: a 7.07 ns, b 68.7 ns
+    pearce5-12     predicted/measured 1.35
+    pearce5-16     predicted/measured 1.10
+    pow6-14        predicted/measured 1.18
+    pow8-10        predicted/measured 1.28
+    pow10-8        predicted/measured 0.93
+    pow12-6        predicted/measured 1.14
+    pow16-4        predicted/measured 1.29
+    rand8-12       predicted/measured 0.29
+    rand8-40       predicted/measured 1.62
+FLINT array, T = a*P + b*box: only 2 inputs, not testable
+output-sensitive, T = c*t: PASS, worst held-out error 1.42x, full fit: c 352 ns
+    pearce5-12     predicted/measured 0.78
+    pearce5-16     predicted/measured 0.77
+    pow4-20        predicted/measured 0.98
+    pow4-30        predicted/measured 0.71
+    pow6-14        predicted/measured 0.97
+    pow8-10        predicted/measured 1.30
+    pow10-8        predicted/measured 1.26
+    pow12-6        predicted/measured 1.28
+    pow16-4        predicted/measured 1.42
+    rand8-12       predicted/measured 1.02
+    rand8-40       predicted/measured 0.81
+output-sensitive, T = c*t + fixed: PASS, worst held-out error 1.42x, full fit: c 351 ns, fixed 6.92e+05 ns
+    pearce5-12     predicted/measured 0.78
+    pearce5-16     predicted/measured 0.76
+    pow4-20        predicted/measured 0.98
+    pow4-30        predicted/measured 0.71
+    pow6-14        predicted/measured 0.97
+    pow8-10        predicted/measured 1.30
+    pow10-8        predicted/measured 1.26
+    pow12-6        predicted/measured 1.28
+    pow16-4        predicted/measured 1.42
+    rand8-12       predicted/measured 1.02
+    rand8-40       predicted/measured 0.80
+classical (ours), T = a*P + b*t: FAIL, worst held-out error 3.16x, full fit: a 8.83 ns, b 25.5 ns
+    pearce5-12     predicted/measured 1.31
+    pearce5-16     predicted/measured 1.16
+    rand8-12       predicted/measured 0.67
+    rand8-40       predicted/measured 0.32
+break-even collision ratio against FLINT's heap (full fit): 40.1
+held-out prediction of the speedup of the output-sensitive method:
+    pow6-14        R  1117.1  predicted  23.56  measured  19.37  ratio 1.22
+    pow8-10        R   616.1  predicted  12.97  measured  13.17  ratio 0.98
+    pow10-8        R   360.5  predicted   7.16  measured   9.67  ratio 0.74
+    pow12-6        R   127.4  predicted   2.76  measured   3.12  ratio 0.88
+    pow16-4        R    31.9  predicted   0.83  measured   0.92  ratio 0.91
+    rand8-12       R    16.8  predicted   0.46  measured   1.60  ratio 0.29
+    pearce5-16     R    14.6  predicted   0.51  measured   0.35  ratio 1.43
+    pearce5-12     R     6.6  predicted   0.36  measured   0.21  ratio 1.73
+    rand8-40       R     1.1  predicted   0.30  measured   0.15  ratio 2.00
+    winner predicted correctly: 8 of 9
+
+=== coefficients int, 6 thread(s) ===
+FLINT heap, T = a*P: FAIL, worst held-out error 7.17x, full fit: a 2.4 ns
+    pearce5-12     predicted/measured 0.84
+    pearce5-16     predicted/measured 1.15
+    pow6-14        predicted/measured 2.02
+    pow8-10        predicted/measured 2.10
+    pow10-8        predicted/measured 1.68
+    pow12-6        predicted/measured 1.96
+    pow16-4        predicted/measured 1.65
+    rand8-12       predicted/measured 0.32
+    rand8-40       predicted/measured 0.14
+FLINT heap, T = a*P + b*t: FAIL, worst held-out error 3.29x, full fit: a 1.39 ns, b 15.3 ns
+    pearce5-12     predicted/measured 1.46
+    pearce5-16     predicted/measured 1.18
+    pow6-14        predicted/measured 1.12
+    pow8-10        predicted/measured 1.19
+    pow10-8        predicted/measured 0.93
+    pow12-6        predicted/measured 1.18
+    pow16-4        predicted/measured 1.25
+    rand8-12       predicted/measured 0.30
+    rand8-40       predicted/measured 1.36
+FLINT array, T = a*P + b*box: only 2 inputs, not testable
+output-sensitive, T = c*t: PASS, worst held-out error 1.99x, full fit: c 103 ns
+    pearce5-12     predicted/measured 0.87
+    pearce5-16     predicted/measured 0.92
+    pow4-20        predicted/measured 0.50
+    pow4-30        predicted/measured 0.55
+    pow6-14        predicted/measured 0.95
+    pow8-10        predicted/measured 1.47
+    pow10-8        predicted/measured 1.49
+    pow12-6        predicted/measured 1.47
+    pow16-4        predicted/measured 1.31
+    rand8-12       predicted/measured 1.17
+    rand8-40       predicted/measured 0.97
+output-sensitive, T = c*t + fixed: PASS, worst held-out error 1.68x, full fit: c 88.7 ns, fixed 1.5e+07 ns
+    pearce5-12     predicted/measured 0.76
+    pearce5-16     predicted/measured 0.77
+    pow4-20        predicted/measured 1.23
+    pow4-30        predicted/measured 0.59
+    pow6-14        predicted/measured 0.92
+    pow8-10        predicted/measured 1.33
+    pow10-8        predicted/measured 1.33
+    pow12-6        predicted/measured 1.35
+    pow16-4        predicted/measured 1.41
+    rand8-12       predicted/measured 1.03
+    rand8-40       predicted/measured 0.84
+classical (ours), T = a*P + b*t: FAIL, worst held-out error 2.91x, full fit: a 2.34 ns, b 7.45 ns
+    pearce5-12     predicted/measured 1.21
+    pearce5-16     predicted/measured 0.95
+    rand8-12       predicted/measured 0.89
+    rand8-40       predicted/measured 0.34
+break-even collision ratio against FLINT's heap (full fit): 62.8
+held-out prediction of the speedup of the output-sensitive method:
+    pow6-14        R  1117.1  predicted  15.78  measured  13.30  ratio 1.19
+    pow8-10        R   616.1  predicted   8.53  measured  10.54  ratio 0.81
+    pow10-8        R   360.5  predicted   4.78  measured   7.63  ratio 0.63
+    pow12-6        R   127.4  predicted   1.87  measured   2.33  ratio 0.80
+    pow16-4        R    31.9  predicted   0.58  measured   0.61  ratio 0.95
+    rand8-12       R    16.8  predicted   0.32  measured   1.24  ratio 0.26
+    pearce5-16     R    14.6  predicted   0.36  measured   0.28  ratio 1.28
+    pearce5-12     R     6.6  predicted   0.27  measured   0.16  ratio 1.68
+    rand8-40       R     1.1  predicted   0.20  measured   0.14  ratio 1.40
+    winner predicted correctly: 8 of 9
